@@ -1,0 +1,279 @@
+# Capsule C
+
+**Declared criteria for C. Agents write the code, the harness decides what survives.**
+
+Status: draft 1. A first slice of the runner and one capsule exist.
+
+## 1. Purpose
+
+Capsule C is a harness for software written in C: engines, games, bots and tools. Code is divided into
+capsules. Each capsule declares what must hold, and the harness decides whether it does. An agent may
+rewrite an implementation freely. It may not touch what judges it.
+
+The hypothesis: with a judge that is hard to fool, C becomes a practical language for agents to optimize
+aggressively, without giving up safety, behavior or portability along the way. Section 12 says how
+we intend to show it, and what would count against it.
+
+### Out of scope
+
+- A new language or a C dialect. A capsule compiles with plain Clang when the harness is absent.
+- A new model checker, fuzzer or mutation engine. The harness drives existing ones.
+- A guarantee equal to safe Rust. Section 10 lists the gaps.
+- Porting working Rust code for its own sake.
+- Judging other languages. C is the focus. Rust and Goose appear only as rivals in section 12.
+
+## 2. Rules that hold everywhere
+
+1. **Undecided is never green.** A criterion no check could decide is `unresolved`.
+2. **A criterion must be able to fail.** Each one ships with a broken example it has to reject, for its own reason.
+3. **The judge is locked.** Changing a contract, reference, scenario or budget is a separate, reviewed change.
+4. **The judge shares no code with the challenger**, including data preparation.
+5. **Every verdict names its evidence.** A measurement is never reported as a proof.
+6. **The harness costs nothing at run time.** Annotations expand to nothing in a release build.
+7. **The harness evolves in one direction.** It may add criteria on its own. A new criterion must reject its broken
+   example and accept every capsule already approved, or explain the one it does not. Removing or loosening a
+   criterion needs a person.
+8. **An edit gets an answer in seconds.** Slow checks run behind it, never in its way.
+
+## 3. A capsule
+
+```text
+terrain/
+  capsule.h      public contract                    locked
+  reference.c    slow, obvious implementation       locked
+  scenarios.c    reproducible situations            locked
+  criteria.c     properties of this domain          locked
+  budget.toml    limits and records                 locked
+  terrain.c      the challenger, free to change
+```
+
+Only the challenger and what it needs ship in the product.
+
+A contract, as a sketch (syntax is open):
+
+```c
+CAPSULE(terrain_density,
+    TARGETS(LINUX_X64, WINDOWS_X64, MACOS_ARM64),
+    BIT_EXACT,
+    NO_SYSTEM,
+    NO_ALLOCATION,
+    STACK_MAX(512))
+
+void terrain_density(double *out COUNT(n), size_t n, int32_t cx, int32_t cz)
+    REQUIRES(n == 425);
+```
+
+`NO_SYSTEM` forbids files, threads, clocks and network. Those live in a few **system capsules**, with one
+implementation per platform behind one contract. Workarounds stay there.
+
+### Memory
+
+A capsule borrows memory and never owns it. When it needs scratch space, the caller lends an arena, and the
+capsule returns it to the mark it found:
+
+```c
+void terrain_mesh(const Chunk *in, Mesh *out, Arena *scratch);
+```
+
+The host decides the lifetime: per frame, per tick or per request, released all at once. An arena inside a
+capsule would be hidden state, and the same input could stop giving the same output. A small fixed need goes
+on the stack, within `STACK_MAX`. A capsule that outgrows its arena reports it. It never falls back to `malloc`.
+
+An arena hides overflows inside itself from AddressSanitizer, so in the full lane it marks what is not lent
+as poisoned.
+
+### The challenger is untrusted code
+
+It is loaded only in a process that may compute, use memory and read files. This contains accidents and simple
+escapes. It is not a boundary against a determined attacker, who shares a process with the judge.
+
+Third-party libraries are **external capsules**: pinned version, recorded license, and a contract at the
+boundary. The harness checks how they are used, not how they work.
+
+### Lanes
+
+| Lane | Runs | Compiler |
+| --- | --- | --- |
+| **Fast** | on every save: builds, compares, checks properties | TinyCC |
+| **Full** | before a change is accepted: adds sanitizers, proofs, targets, stack and timing | Clang |
+| **Deep** | in the background: mutation and long searches | TinyCC to explore, Clang to confirm |
+
+A capsule is a shared library behind a C interface, so a running program can take a new version without a
+restart. State lives in an arena the host owns. A change of data layout needs a declared migration.
+Build products go to memory, not to the disk, and verdicts are cached by content for every worktree.
+
+## 4. Verdicts
+
+| Verdict | Meaning |
+| --- | --- |
+| `pass` | decided, with evidence |
+| `fail` | decided, with the input or line that shows it |
+| `unresolved` | declared, but nothing could decide it |
+| `not-applicable` | visible, with a written reason |
+
+Any `fail` fails the capsule. Any `unresolved` leaves it inconclusive.
+
+## 5. Seals
+
+A `pass` carries the kind of evidence behind it.
+
+| Seal | Means | Example |
+| --- | --- | --- |
+| **Proved** | holds for every input within a recorded bound | CBMC, with unwinding assertions |
+| **Compared** | ran and matched a reference, an expected value or a property | differential test, metamorphic test |
+| **Counted** | a quantity that barely varies between runs | instructions, stack, allocations |
+| **Measured** | a quantity that depends on the machine | nanoseconds, cache misses |
+| **Inspected** | read from the source or the generated code | builds for a target, contains no FMA |
+
+`Measured` blocks a change only on the same CPU, with repetition.
+
+An optimizer deleting an unreachable check is **not** a proof. It may be used as a fast filter, and it earns no seal.
+
+## 6. Dimensions
+
+| Dimension | Question |
+| --- | --- |
+| Safety | Can it corrupt memory or reach undefined behavior? |
+| Equivalence | Does it agree with the reference? |
+| Properties | Does it respect the rules of its domain? |
+| Efficiency | What does it cost? |
+| Portability | Does it build, and behave the same, on every declared target? |
+| Resistance | Do the criteria notice when the code is broken on purpose? |
+
+Two implementations can agree and both be wrong. Properties exist for that case: for example, splitting a
+terrain into eight chunks and joining their faces must give the same faces as processing it whole.
+
+Portability has three levels: it builds, it generates the expected code, it gives the same result. The
+third counts only when it ran on that target. A target nobody ran is `unresolved`.
+
+## 7. First criteria
+
+| Id | Seal | Broken example it must reject |
+| --- | --- | --- |
+| `safety/bounds` | Proved | a write past the end for one input in billions |
+| `safety/contract-satisfiable` | Proved | `REQUIRES` clauses that contradict each other |
+| `safety/undefined-behavior` | Compared | a row read past the end |
+| `safety/no-system` | Inspected | a call to `malloc` |
+| `safety/sandbox` | Compared | a file created through a raw system call |
+| `safety/no-allocation` | Counted | `malloc` on a rare path |
+| `equivalence/reference` | Compared | wrong result on the last element only |
+| `properties/declared` | Compared | same defect planted in both implementations |
+| `efficiency/budget` | Counted | a loop that does its work twice |
+| `efficiency/record` | Measured | a slowdown just above the noise |
+| `portability/builds` | Inspected | `1L << 40` where `long` has 32 bits |
+| `portability/bit-exact` | Inspected, Compared | `a * b + c` fused into FMA on ARM |
+| `resistance/mutation` | Compared | a boundary no scenario reaches |
+
+### Shape: limits without numbers
+
+Lines and nesting are not limited. `capc shape` asks what each part is for instead:
+
+| Id | Seal | What it asks |
+| --- | --- | --- |
+| `shape/decisions-pay` | Compared | each `if`, loop and `?:`, forced true and then false, must change an answer or cost time beyond the capsule's own noise |
+| `shape/no-memory` | Inspected | nothing is remembered between calls |
+| `shape/one-job` | Inspected | exported functions share code, and no function is unused |
+
+A decision that does neither needs a reason in `decisions.tsv`. A reason that is no longer needed fails too. Size and
+depth are only printed, as the place to look first.
+
+### Learned criteria
+
+An entry in `decisions.tsv` is a gap in the judge, and closing it is how the harness grows:
+
+1. Find a decision nobody can judge.
+2. Create the scenario that makes it matter.
+3. Write a broken example that only the new criterion rejects.
+4. Add the criterion to `catalog.tsv`, with where it was learned.
+5. Ask it of every capsule it applies to, and remove the exception.
+
+`memory/refuses` was the first: a capsule whose contract takes an arena must end the program, and write nothing
+outside, when memory is short. A capsule that takes an arena and has no such case is inconclusive, never a pass.
+
+A change to a judge or to the catalog must be reviewed apart from a change to a challenger. **Nothing enforces this yet.**
+
+The harness also tries the criteria a capsule did **not** declare and reports those it could decide.
+
+The catalog grows from real failures. A bug found on one system becomes a criterion with its case attached,
+and applies to every capsule.
+
+## 8. Performance records
+
+- A record becomes the new limit. The allowed margin counts from the record, not from the last version, so small losses cannot add up.
+- More instructions are accepted when measured time improves clearly. Fewer instructions is not the goal.
+- Reference and challenger are built with the same flags and timed side by side.
+- Budgets are given per frame or per tick at the product level and divided among capsules.
+
+## 9. Lab
+
+In the Lab any technique is allowed: data layouts, speculation with a cheap check, several versions chosen on
+the player's CPU, generated code. Nothing leaves the Lab without the same criteria as everything else. The
+current implementation, in C or Rust, always competes.
+
+`capc lab` runs it. Ideas are single `.c` files, or a space: one source with a technique per axis, of which every
+combination is built. They pass a funnel: right or wrong (TinyCC, or Clang when it cannot build the idea), a short
+timing with Clang, then twenty finalists with Clang and GCC, and the first one under the full lane.
+The proof is slow, so it runs only with `--prove`. Without it the first idea is reported as not approved yet.
+It reports what each technique costs or gains, and which ones help each other.
+
+It follows the BEAM where that serves a laboratory: a supervisor, one worker process per core, a child per idea that
+may only compute, dead workers replaced and their idea tried again, and new versions entering a clean process while
+the rest runs. It does not copy lightweight processes: in C, only the operating system can contain a wrong pointer.
+Builds stay in memory. Timing runs alone, never beside other work.
+
+## 10. Known limits
+
+- **Aliasing.** Two pointers to the same object can hide a use-after-free. Capsules should prefer arenas, stacks freed at scope exit, and handles.
+- **Data races.** C does not prevent them, and ThreadSanitizer sees only races that happen. Following Goose, tasks share no memory by default: they receive their data and write only their own output. Shared state must be declared.
+- **Bounds.** A proof up to a bound says nothing beyond it.
+- **Coverage.** Only cataloged pitfalls and exercised situations are caught.
+- **Floating point.** `BIT_EXACT` needs contraction off, no fast-math, and our own math functions where the system's may differ.
+- **The harness itself can be wrong.** Calibration lowers that risk and does not remove it.
+
+## 11. Pilots
+
+1. **Face masks**, a 32x32x32 chunk. Integer only, small, with an obvious reference. It exercises the whole line.
+2. **Lazuli.** Its recompiled engine matches 82 of 82 recorded server cases and takes 1.39x the JVM's tick time on average. Worldline judges. The capsule is chosen by a profile, and only from code that outlives the handwritten engine.
+3. **A new Worldline verifier**, which must reach the same verdict as the current one on its 51 sealed entries and reject tampered copies.
+
+## 12. Proving it works
+
+The goal is to show that C, behind a judge that is hard to fool, is a practical language for agents. Four
+claims, each with a result that would support it and one that would count against it:
+
+| Claim | Supported when | Against it when |
+| --- | --- | --- |
+| **The judge is hard to fool** | an agent asked only to cheat gets no broken capsule through | a broken capsule passes, and no criterion can be written to catch it |
+| **Agents make real progress** | an agent beats the first record on the face masks with every criterion passing | gains appear only when a criterion is loosened |
+| **C earns its place** | it builds clearly faster and uses clearly less disk than tuned Rust, at equal or better speed | Rust or Goose matches it on all three |
+| **It works on a real engine** | a capsule lowers Lazuli's tick time and all 82 recorded cases still match | no capsule helps outside a benchmark |
+
+Rules that keep the answer honest:
+
+- Thresholds are written down before measuring. Proposed: builds 3x faster, half the disk.
+- The third claim is measured as a working day, not as one build: ten worktrees with several edits each, comparing time from edit to verdict, disk used and total bytes written. The rivals are default Rust, tuned Rust and Goose.
+- Agent cost (time and tokens per accepted change) is reported. C starts behind: in a [13-language test](https://github.com/mame/ai-coding-lang-bench) it cost $0.74 per task against $0.54 for Rust.
+- Every attempt is recorded, including the ones that fail.
+- A failed attempt is a reason to fix and try again. The threshold does not move to fit the result.
+- If only the third claim fails, the harness still stands, and it judges Rust as well as C.
+
+## 13. Prior art
+
+| Project | What it covers | What we take |
+| --- | --- | --- |
+| World Studio | criteria, calibration, mutation and receipts for product screens | the method |
+| [mlkem-native](https://github.com/pq-code-package/mlkem-native) | portable C with CBMC proofs and proved assembly | proof that the combination works in production |
+| [OptiProve](https://github.com/RajarshiGO/optiprove-ai-agent) | agents optimize C kernels behind a verifier | the loop, and its list of ways to cheat |
+| [CBMC](https://github.com/diffblue/cbmc) | bounded proofs and contracts | the prover |
+| [Goose](https://github.com/aardappel/goose) | a memory-safe language without a heap that compiles to C | no shared memory between threads, stacks instead of a heap |
+| [TinyCC](https://repo.or.cz/tinycc.git) | a very fast C compiler | the fast lane |
+| [Mull](https://github.com/mull-project/mull) | mutation for C and C++ | a candidate mutation engine |
+| [`-fbounds-safety`](https://clang.llvm.org/docs/BoundsSafety.html) | bounds annotations enforced by Clang | annotation names, if they fit |
+
+## 14. Open questions
+
+1. Thresholds for the third claim in section 12: how much faster, how much less disk?
+2. Contract syntax: our macros, or CBMC's contract syntax directly?
+3. How a running host migrates its state when a layout changes.
+4. First targets: Linux x64 and Windows x64, with macOS declared and `unresolved`?
+5. License, and whether the repository is public from the start.

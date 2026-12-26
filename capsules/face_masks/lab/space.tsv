@@ -1,0 +1,5 @@
+PACK	bytes swar sse2 avx2 avx512
+EDGE	tail overlap
+KEEP	all rolling
+EMIT	mixed split avx2 avx512
+SKIP	never empty

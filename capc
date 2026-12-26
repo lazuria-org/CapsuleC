@@ -1,0 +1,8 @@
+#!/bin/sh
+# Builds the runner once per version of its source, in memory, and runs it.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+key=$(cat "$here/src/capc.c" "$here/include/capsule.h" "$here/src/sandbox.h" "$here/src/lab.h" "$here/src/shape.h" | sha256sum | cut -c1-16)
+bin=/dev/shm/capc-bin-$(id -u)-$key
+[ -x "$bin" ] || { clang -O2 -Wall -Wextra -Werror "$here/src/capc.c" -lm -o "$bin.$$" && mv "$bin.$$" "$bin"; }
+exec "$bin" "$@"

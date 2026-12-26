@@ -1,0 +1,3 @@
+# Criteria the harness learned. A line is added when code could not be judged and now can.
+# criterion	what it asks	learned from	rejects (calibration)	asked of
+memory/refuses	with too little memory the capsule ends the program and writes nothing outside	worldline3 diff: a check nobody could notice, first excused in decisions.tsv	worldline3 capsules/diff/broken/no_room_check.c	every capsule whose contract takes an arena
