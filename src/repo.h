@@ -38,6 +38,24 @@ static int one_of(const char *word, const char *const *list) {
   return 0;
 }
 
+/* A single shell entry point may share a judged program's name. Skill prose lives in a
+ * named directory. Neither role admits loose C, scripts in the skills tree or fixture code. */
+static int guide_file(const char *path) {
+  if (!strncmp(path, "skills/", 7)) {
+    const char *s = path + 7;
+    const size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    return n && n < 64 && !strcmp(s + n, "/SKILL.md");
+  }
+  if (strchr(path, '/') || strchr(path, '.')) return 0;
+  for (int i = 0; i < member_count; i++) {
+    if (members[i].program && !strcmp(path, members[i].name)) {
+      char file[PATH_LEN], first[16];
+      return slurp(text(file, "%s/%s", root, path), first, sizeof first) && !strncmp(first, "#!/bin/sh\n", 10);
+    }
+  }
+  return 0;
+}
+
 /* Every file has a role. There is no place for loose code, so a scenario can only be data. */
 static void known_files(void) {
   static const char *const ROOT[] = {"README.md", "DESIGN.md", "AGENTS.md", "CLAUDE.md", "LICENSE", ".gitignore", ".gitattributes", "capc", ".githooks/commit-msg", NULL};
@@ -46,7 +64,7 @@ static void known_files(void) {
     const char *f = files[i], *end = strrchr(f, '.');
     const member *m = owner(f);
     if (!m) {
-      if (!one_of(f, ROOT) && !(!strncmp(f, "docs/", 5) && end && !strcmp(end, ".md"))) fault("repo/known-files", "%s has no role: code belongs to a capsule, situations to cases.bin or echo.bin", f);
+      if (!one_of(f, ROOT) && !guide_file(f) && !(!strncmp(f, "docs/", 5) && end && !strcmp(end, ".md"))) fault("repo/known-files", "%s has no role: code belongs to a capsule, situations to cases.bin or echo.bin", f);
       continue;
     }
     const char *part = f + strlen(m->at) + 1;

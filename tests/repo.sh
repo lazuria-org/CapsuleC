@@ -19,6 +19,11 @@ says() { grep -q "x $2 .*$3" "$W/$1/../$1.out"; }
 D=(clean loose scenario unjudged unused copy number filler page cycle private stale mixed silent weaker worse)
 for d in "${D[@]}"; do clean "$d" & done; wait
 cd "$W" || exit 2
+mkdir -p clean/skills/c-review loose/skills/c-review
+echo '# review' > clean/skills/c-review/SKILL.md
+printf '#!/bin/sh\nexec ./build/count "$@"\n' >clean/count
+echo 'int code;' >loose/skills/c-review/loose.c
+echo '#!/bin/sh' >loose/unowned
 echo 'int x;' > loose/notes.c
 mkdir scenario/capsules/words/scenarios; echo 'int main(void) { return 0; }' > scenario/capsules/words/scenarios/m423.c
 rm unjudged/capsules/words/judge.c
@@ -40,6 +45,7 @@ n=0; for d in "${D[@]}"; do
   [ $((++n % 4)) = 0 ] && wait
 done; wait
 ok "a clean repository passes" 'grep -q "^code 0" clean.out'
+ok "no code in skills or unowned launchers" 'says loose repo/known-files loose.c && says loose repo/known-files unowned'
 (cd clean; "$C/capc" repo . --release > ../release.out; echo "code $?" >> ../release.out)
 ok "a local pass with missing evidence cannot certify a release" 'grep -q "^code 2" release.out && grep -q "release needs evidence" release.out'
 ok "again, from the receipts, in less than two seconds" '[ "$(cd clean; "$C/capc" repo . | sed -n "s/.*in \([0-9]*\)\..*/\1/p")" -lt 2 ]'

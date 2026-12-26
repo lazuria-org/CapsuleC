@@ -2,6 +2,8 @@
 
 Declared criteria for C. Agents write the code, the harness decides what survives.
 
+See [agent guidance](AGENTS.md) for the C skills and [paired evaluations](evals/README.md) for testing changes.
+
 Early draft. The idea and its limits are in [SPEC.md](SPEC.md).
 
 ```sh
