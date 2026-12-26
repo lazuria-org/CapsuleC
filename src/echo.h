@@ -34,6 +34,15 @@ static int ending(int st) {
   return WTERMSIG(st) == SIGALRM ? HUNG : WTERMSIG(st) == SIGSEGV || WTERMSIG(st) == SIGBUS ? CRASHED : STRANGE;
 }
 
+/* How many echoes a batch has: as many as the challenger hears in a small part of the time a batch is given, so slow code
+ * is not taken for code that is stuck. */
+static int at_once = 1;
+
+static void pace(double ms) {
+  if (ms < 40 && at_once < ECHOES) at_once *= 2;
+  if (ms > 160 && at_once > 1) at_once /= 2;
+}
+
 /* Every echo of the batch, in one process that is replaced each time an echo ends it. */
 static void hear(const cap_judge *e, const char *symbol, const char *so, batch *b, uint64_t *said, int backwards) {
   for (b->current = 0; b->current < b->n; b->current++) {
@@ -86,7 +95,7 @@ static void shorten(const cap_judge *e, const char *symbol, const char *so, cons
   for (uint32_t size = (s->n + 1) / 2; size && s->n;) {
     int hit = -1;
     for (uint32_t from = 0; from < s->n && hit < 0;) {
-      for (b->n = 0; b->n < ECHOES && from < s->n; from += size, b->n++) {
+      for (b->n = 0; b->n < at_once && from < s->n; from += size, b->n++) {
         const uint32_t cut = size < s->n - from ? size : s->n - from;
         situation *x = &b->e[b->n];
         x->n = s->n - cut, memcpy(x->s, s->s, from), memcpy(x->s + from, s->s + from + cut, s->n - from - cut);
@@ -307,14 +316,17 @@ static void explore(const cap_judge *e, const char *symbol, const char *so, char
   for (int i = 0; i < kept && moments < KEPT; i++) if (kept_s[i].n <= ECHO_ROOM / 4) start[moments].n = kept_s[i].n, memcpy(start[moments++].s, kept_s[i].p, kept_s[i].n);
   if (!moments) moments = 1; /* from nothing */
   while (now_ms() < until) {
-    for (b->n = 0; b->n < ECHOES; b->n++) {
+    for (b->n = 0; b->n < at_once; b->n++) {
       situation *s = &b->e[b->n];
       const situation *from = &start[echo_random(&random) % (uint64_t)moments];
       s->n = from->n, memcpy(s->s, from->s, from->n);
       for (int k = 1 + (int)(echo_random(&random) % 6); k > 0; k--) s->n = (uint32_t)echo_text(&random, s->s, s->n, ECHO_ROOM);
     }
     char split[ECHOES] = {0};
-    listen(e, symbol, so, NULL, b), c->heard += b->n;
+    const double asked = now_ms();
+    listen(e, symbol, so, NULL, b);
+    c->heard += b->n;
+    pace((now_ms() - asked) / 2);
     for (int i = 0; i < b->n; i++) {
       int none = 0;
       if (tells(b, i, 1) && atomic_compare_exchange_strong(&c->own.state, &none, 1))

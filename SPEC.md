@@ -106,6 +106,13 @@ and loop bound. The default unwind limit is 36. A proof may declare a larger bou
 `/* capc-unwind: 66 */` in `prove.c`. Unwinding assertions stay on. A timeout after 240 seconds leaves the
 proof unresolved. Proof claims apply only to the assumptions and properties of the declared model.
 
+Every safety criterion runs before a program exists: strict warnings, two static analyzers, sanitizers over the
+recorded situations, and proofs. The program that ships carries none of them and pays for none of them.
+A proof also covers division by zero, pointer arithmetic and a float converted to a whole number it does not fit in,
+which C leaves undefined. A whole number that wraps in a written cast is counted and allowed. A subject that does not
+build with a sanitizer is unresolved: that says nothing of what it does, and calibration must not take it for a reason.
+Keep the parts of a proof on separate paths (`if (any()) a(); else b();`): solved together they can take minutes.
+
 ## 4. Verdicts
 
 | Verdict | Meaning |
@@ -157,6 +164,8 @@ third counts only when it ran on that target. A target nobody ran is `unresolved
 | `safety/bounds` | Proved | a write past the end for one input in billions |
 | `safety/contract-satisfiable` | Proved | `REQUIRES` clauses that contradict each other |
 | `safety/undefined-behavior` | Compared | a row read past the end |
+| `safety/uninitialized` | Compared | a decision taken by a flag nobody set |
+| `safety/static` | Inspected | 32 bits dropped in a conversion without a cast |
 | `safety/no-system` | Inspected | a call to `malloc` |
 | `safety/sandbox` | Compared | a file created through a raw system call |
 | `safety/no-allocation` | Counted | `malloc` on a rare path |

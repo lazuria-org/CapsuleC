@@ -312,7 +312,8 @@ static int is_port(const char *symbol) {
 
 /* What a capsule asks of the system is listed in system.tsv: function, then why. Nothing more, and nothing unused. */
 static void check_symbols(const char *src, result *r) {
-  static const char *const FREE[] = {"memcpy", "memset", "memmove", "memcmp", "bcmp", "memchr", "strlen", "strcmp", "strchr", "strrchr"};
+  static const char *const FREE[] = {"memcpy", "memset", "memmove", "memcmp", "bcmp", "memchr", "strlen", "strcmp", "strchr", "strrchr",
+                                    "sqrt", "sqrtf", "floor", "ceil", "fabs"}; /* these have one right answer, everywhere */
   char o[PATH_LEN], log[PATH_LEN], l[300], bad[200] = "", table[PATH_LEN], asked[64][64];
   int count = 0, used = 0;
   FILE *t = fopen(text(table, "%s/system.tsv", dir), "r");
@@ -342,43 +343,73 @@ static void check_symbols(const char *src, result *r) {
   else set(r, "safety/no-system", "Inspected", CAP_PASS, use_count ? "calls only the capsules it is built on" : "calls nothing outside itself");
 }
 
-static void check_sanitizers(const char *src, result *r) {
+/* What a sanitizer looks for. They cannot be in the same program, so each has its own. */
+typedef struct { const char *id, *flags, *extra, *clean, *file; } sanitizer;
+static const sanitizer ADDRESS = {"safety/undefined-behavior", "-fsanitize=address,undefined,float-cast-overflow", "-fstrict-flex-arrays=3", "every scenario clean under ASan and UBSan", "san"};
+static const sanitizer MEMORY = {"safety/uninitialized", "-fsanitize=memory", "-fsanitize-memory-track-origins", "every scenario and answer clean under MSan", "msan"};
+
+static void sanitize(const char *src, const sanitizer *k, result *r) {
   char exe[PATH_LEN], log[PATH_LEN], main_c[PATH_LEN], judge_c[PATH_LEN], e[300];
-  text(exe, "%s/san", tmp), text(log, "%s/san.log", tmp), text(main_c, "%s/san.c", tmp), text(judge_c, "%s/at%s/judge.c", home, dir);
-  setenv("ASAN_OPTIONS", "detect_leaks=0:symbolize=0", 1), setenv("UBSAN_OPTIONS", "symbolize=0", 1);
+  /* Folding a branch on indeterminate data before MSan runs can erase the observation. */
+  const char *level = k == &MEMORY ? "-O0" : "-O1";
+  text(exe, "%s/%s", tmp, k->file), text(log, "%s/%s.log", tmp, k->file), text(main_c, "%s/%s.c", tmp, k->file), text(judge_c, "%s/at%s/judge.c", home, dir);
+  setenv("ASAN_OPTIONS", "detect_leaks=0:symbolize=0", 1), setenv("UBSAN_OPTIONS", "symbolize=0", 1), setenv("MSAN_OPTIONS", "symbolize=0", 1);
   if (edge) {
     report *said = shared(sizeof *said);
-    if (BUILD(log, 60, "clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", "-pthread", "-o", exe, (char *)src)) { set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers"); return; }
-    judge_edge(exe, said), set(r, "safety/undefined-behavior", "Compared", CAP_PASS, "every scenario clean under ASan and UBSan");
-    for (int i = 0; i < said->count; i++) if (said->r[i].verdict == CAP_FAIL) set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "%s: %.200s", said->r[i].id, said->r[i].why);
+    if (BUILD(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-pthread", "-o", exe, (char *)src)) { set(r, k->id, "Compared", CAP_UNRESOLVED, "does not build with sanitizers"); return; }
+    judge_edge(exe, said), set(r, k->id, "Compared", CAP_PASS, "%s", k->clean);
+    for (int i = 0; i < said->count; i++) if (said->r[i].verdict == CAP_FAIL) set(r, k->id, "Compared", CAP_FAIL, "%s: %.200s", said->r[i].id, said->r[i].why);
     return;
   }
   FILE *f = fopen(main_c, "w");
-  if (!f) { set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
-  fprintf(f, "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stdio.h>\n#include <capsule_c/judge.h>\n"
+  if (!f) { set(r, k->id, "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
+  fprintf(f, "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <capsule_c/judge.h>\n"
              "#define SANDBOX_SANITIZER\n#include \"%s/src/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
              "cap_fn cap_symbol(const char *s) { cap_fn f; *(void **)&f = dlsym(RTLD_DEFAULT, s); return f; }\n"
+             "#if __has_feature(memory_sanitizer)\n#include <sanitizer/msan_interface.h>\n#else\n#define __msan_check_mem_is_initialized(p, n) ((void)(p), (void)(n))\n#endif\n"
+             "static void answer(const cap_judge *j, const char *s, size_t n) { /* fresh memory each time: what is not written is known */\n"
+             "char *out = malloc(1 << 20); size_t said = j->answer(cap_symbol(j->symbol), s, n, out, 1 << 20); __msan_check_mem_is_initialized(out, said); free(out); }\n"
              "static void hear(const cap_judge *j, const char *path) { /* each situation in a piece of its own size */\n"
-             "FILE *k = fopen(path, \"rb\"); unsigned n; char *out = malloc(1 << 20);\n"
-             "for (int part = 0; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) exit(9); if (part %% 2) j->answer(cap_symbol(j->symbol), s, n, out, 1 << 20); free(s); } }\n"
+             "FILE *k = fopen(path, \"rb\"); unsigned n;\n"
+             "for (int part = 0; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) exit(9); if (part %% 2) answer(j, s, n); free(s); } }\n"
              "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
              "for (size_t i = 0; i < j->count; i++) if (j->checks[i].check(cap_symbol(j->symbol), w, sizeof w) == CAP_FAIL) return puts(w), 8;\n"
-             "if (j->answer) hear(j, \"%s/cases.bin\"), hear(j, \"%s/echo.bin\");\nreturn 0; }\n",
+             "if (j->answer) { for (const char *const *s = j->start; s && *s; s++) answer(j, *s, strlen(*s)); hear(j, \"%s/cases.bin\"), hear(j, \"%s/echo.bin\"); }\nreturn 0; }\n",
           harness, dir, dir);
   fclose(f);
-  int bad = BUILD(log, 60, "clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, (char *)src, "-o", exe);
-  if (bad) { line_with(log, "error", e, sizeof e), set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers: %s", e); return; }
+  int bad = BUILD(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, (char *)src, "-lm", "-o", exe);
+  if (bad) { line_with(log, "error", e, sizeof e), set(r, k->id, "Compared", CAP_UNRESOLVED, "does not build with sanitizers: %s", e); return; } /* says nothing of what it does */
   bad = RUN(log, 60, exe);
-  line_with(log, bad && bad != 8 ? "rror" : "", e, sizeof e);
-  if (bad == -SIGSYS) set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "stopped by the sandbox");
-  else if (bad) set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "%s", *e ? e : "stopped under sanitizers");
-  else set(r, "safety/undefined-behavior", "Compared", CAP_PASS, "every scenario clean under ASan and UBSan");
+  line_with(log, bad && bad != 8 ? "Sanitizer" : "", e, sizeof e);
+  if (bad && bad != 8 && !*e) line_with(log, "rror", e, sizeof e);
+  if (bad == -SIGSYS) set(r, k->id, "Compared", CAP_UNRESOLVED, "stopped by the sandbox");
+  else if (bad == -SIGALRM) set(r, k->id, "Compared", CAP_UNRESOLVED, "did not finish in 60 s");
+  else if (bad) set(r, k->id, "Compared", CAP_FAIL, "%s", *e ? e : "stopped under sanitizers");
+  else set(r, k->id, "Compared", CAP_PASS, "%s", k->clean);
+}
+
+static void check_sanitizers(const char *src, result *r) { sanitize(src, &ADDRESS, r); }
+static void check_uninitialized(const char *src, result *r) { sanitize(src, &MEMORY, r); }
+
+/* What compilers can say without running anything: numbers that change when converted, names that hide others, and the
+ * paths two static analyzers can follow. Only what found no false alarm in the capsules that exist is asked. */
+static void check_static(const char *src, result *r) {
+  char log[PATH_LEN], object[PATH_LEN], e[300];
+  text(log, "%s/static.log", tmp), text(object, "%s/static.so", tmp);
+  int bad = BUILD(log, 60, "clang", "-O2", "-fsyntax-only", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Wvla", "-Walloca", "-Wpointer-arith", "-Wnull-dereference",
+                  "-Wimplicit-fallthrough", "-Wstrict-prototypes", "-Wconditional-uninitialized", "-Werror", "-pthread", (char *)src);
+  if (!bad) bad = BUILD(log, 60, "clang", "--analyze", "--analyzer-output", "text", "-Xclang", "-analyzer-werror", "-Xclang", "-analyzer-checker=core,unix,deadcode,nullability,alpha.security.ArrayBoundV2", (char *)src);
+  if (!bad) bad = BUILD(log, 60, "gcc", "-O2", "-fanalyzer", "-Warray-bounds=2", "-Wstringop-overflow=4", "-Wmaybe-uninitialized", "-Werror", "-pthread", "-shared", "-fPIC", "-o", object, (char *)src);
+  line_with(log, "error", e, sizeof e);
+  if (bad == -SIGALRM) set(r, "safety/static", "Inspected", CAP_UNRESOLVED, "an analyzer did not finish in 60 s");
+  else if (bad) set(r, "safety/static", "Inspected", CAP_FAIL, "%s", *e ? e : "refused by an analyzer");
+  else set(r, "safety/static", "Inspected", CAP_PASS, "nothing found by strict warnings and two static analyzers");
 }
 
 static void check_targets(const char *src, result *r) {
   static const char *const T[] = {"x86_64-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-linux-gnu", "x86_64-apple-macos11", "arm64-apple-macos11"};
   char log[PATH_LEN], t[80], e[300], header[PATH_LEN];
-  if (!access(text(log, "%s/system.tsv", dir), R_OK)) { set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "it talks to the system, and only Linux has a version so far"); return; }
+  const int asks = !access(text(log, "%s/system.tsv", dir), R_OK);
   text(log, "%s/target.log", tmp), text(header, "%s/string.h", tmp);
   /* the other systems' headers are not here: these functions are the same, and exist, in all of them */
   FILE *f = fopen(header, "w");
@@ -386,12 +417,16 @@ static void check_targets(const char *src, result *r) {
   fputs("#pragma once\n#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
         "void *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nvoid *memchr(const void *, int, size_t);\nsize_t strlen(const char *);\n"
         "int strcmp(const char *, const char *);\nchar *strchr(const char *, int);\nchar *strrchr(const char *, int);\n", f);
+  fclose(f), f = fopen(text(header, "%s/math.h", tmp), "w");
+  if (!f) { set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "no room for math.h"); return; }
+  fputs("#pragma once\ndouble sqrt(double);\ndouble floor(double);\ndouble ceil(double);\ndouble fabs(double);\nfloat sqrtf(float);\nfloat floorf(float);\nfloat fabsf(float);\ndouble sin(double);\ndouble cos(double);\n", f);
   fclose(f);
   for (int i = 0; i < 5; i++) {
     snprintf(t, sizeof t, "--target=%s", T[i]);
     if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, include_own, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
       line_with(log, "error", e, sizeof e);
-      set(r, "portability/builds", "Inspected", CAP_FAIL, "%s: %s", T[i], strstr(e, "error") ? strstr(e, "error") : e);
+      if (asks) set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "it talks to the system, and only Linux has a version so far");
+      else set(r, "portability/builds", "Inspected", CAP_FAIL, "%s: %s", T[i], strstr(e, "error") ? strstr(e, "error") : e);
       return;
     }
   }
@@ -410,6 +445,25 @@ static void check_stack(const char *src, result *r) {
   limit = (long)budget("stack");
   if (most < 0 || limit < 0) set(r, "efficiency/stack", "Counted", CAP_UNRESOLVED, "%ld bytes; no record in budget.tsv", most);
   else set(r, "efficiency/stack", "Counted", most <= limit ? CAP_PASS : CAP_FAIL, "%ld bytes, record %ld", most, limit);
+}
+
+/* 1: everything holds. A whole number that wraps in a conversion is defined, and written on purpose: strict warnings ask
+ * for the cast. One that comes from a float it does not fit in is not defined at all, and stays a failure. */
+static int said_by_cbmc(const char *log, char *e, size_t size) {
+  char l[600], first[300] = "";
+  int all = 0, wrap = 0, bad = 0;
+  FILE *f = fopen(log, "r");
+  while (f && fgets(l, sizeof l, f)) {
+    int n = 0;
+    if (sscanf(l, "** %*d of %d failed", &n) == 1) all = n;
+    if (!strstr(l, ": FAILURE")) continue;
+    const int whole = strstr(l, "type conversion in") && (strstr(l, "on signed to ") || strstr(l, "on unsigned to "));
+    if (whole) wrap++; else if (!bad++) l[strcspn(l, "\n")] = 0, snprintf(first, sizeof first, "%.299s", l);
+  }
+  if (f) fclose(f);
+  if (bad) snprintf(e, size, "%s", first);
+  else snprintf(e, size, "%d claims, 0 failed (%d conversions wrap)", all - wrap, wrap);
+  return !bad && all > 0;
 }
 
 static void check_proof(const char *src, result *r) {
@@ -433,7 +487,7 @@ static void check_proof(const char *src, result *r) {
     return;
   }
   int key_error = BUILD(log, 15, "bash", "-ec", "set -o pipefail; bin=$1; limit=$2; shift 2; "
-                        "{ printf 'cbmc-v2 %s\\n' \"$limit\"; sha256sum < \"$bin\"; gcc -E -P \"$@\"; } | sha256sum",
+                        "{ printf 'cbmc-v3 %s\\n' \"$limit\"; sha256sum < \"$bin\"; gcc -E -P \"$@\"; } | sha256sum",
                         "proof", bin, unwind, one);
   line_with(log, " ", key, sizeof key);
   key[strcspn(key, " ")] = 0;
@@ -446,9 +500,8 @@ static void check_proof(const char *src, result *r) {
   if (*kept) { set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s (from the book)", kept); return; }
   setenv("LD_LIBRARY_PATH", e, 1);
   int c = BUILD(log, 240, bin, one, "--unwind", unwind, "--unwinding-assertions", "--bounds-check", "--pointer-check",
-              "--undefined-shift-check", "--signed-overflow-check", "--object-bits", "16", "--slice-formula", "--drop-unused-functions");
-  line_with(log, c == 10 ? ": FAILURE" : " failed (", e, sizeof e);
-  if (c == 0) {
+              "--undefined-shift-check", "--signed-overflow-check", "--div-by-zero-check", "--pointer-overflow-check", "--conversion-check", "--object-bits", "16", "--slice-formula", "--drop-unused-functions");
+  if ((c == 0 || c == 10) && said_by_cbmc(log, e, sizeof e)) {
     set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s", e);
     char part[PATH_LEN]; /* only a proof is kept, never a failure; whole or not at all */
     text(part, "%s/.cache/capsule-c/proofs", getenv("HOME")), mkdir(part, 0700), text(part, "%s.%d", book, (int)getpid());
@@ -560,11 +613,11 @@ static void check_time(const char *so, report *all) {
 
 /* `proof` off: the slow proof is left out, and says so nowhere, so only calibration may ask for that. */
 static int full(const char *src, report *all, int timing, int proof) {
-  void (*const task[])(const char *, result *) = {check_symbols, check_sanitizers, check_targets, check_stack, check_proof};
+  void (*const task[])(const char *, result *) = {check_symbols, check_sanitizers, check_uninitialized, check_static, check_targets, check_stack, check_proof};
   report *side = shared(sizeof *side);
   char so[PATH_LEN];
-  pid_t p[5];
-  const int tasks = proof ? 5 : 4;
+  pid_t p[7];
+  const int tasks = proof ? 7 : 6;
   for (int i = 0; i < tasks; i++) if ((p[i] = fork()) == 0) { task[i](src, &side->r[i]); _exit(0); }
   memset(all, 0, sizeof *all);
   if (build_clang(src, text(so, "%s/full.so", tmp))) set(&all->r[all->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang");
@@ -690,7 +743,7 @@ static int plant(const char *src, char *s, size_t room, mutant *m, int max, int 
       snprintf(id, sizeof id, "m%d", w), text(path, "%s/m%d.c", tmp, w);
       for (int i = w; i < n; i += JOBS) {
         if (!put_mutant(path, s, &m[i])) _exit(1);
-        (*survived)[i] = !fast(path, id, r);
+        (*survived)[i] = fast(path, id, r) != 1; /* with nothing to compare, nothing was noticed */
       }
       _exit(0);
     }

@@ -3,3 +3,6 @@
 memory/refuses	with too little memory the capsule ends the program and writes nothing outside	worldline3 diff: a check nobody could notice, first excused in decisions.tsv	worldline3 capsules/diff/broken/no_room_check.c	every capsule whose contract takes an arena
 echo/answers	the oracle's answers to the echoes kept in echo.bin	worldline3 diff: 6 planted defects that 3500 pairs did not notice	tests/echo.sh	every capsule whose judge has an `answer`
 safety/undefined-behavior in arenas	under AddressSanitizer, memory of an arena that was not taken is out of bounds	worldline3 diff: a token read past the end of its piece, inside the arena	worldline3 capsules/diff/broken/reads_beside.c	every capsule built on `base`
+safety/uninitialized	no decision and no answer comes from memory nobody wrote	worldline3 ground: a warning about leftover memory that only MemorySanitizer, run by hand, could settle	capsules/face_masks/broken/forgets_to_start.c	every capsule and program
+safety/static	strict warnings and two static analyzers find nothing	worldline3 terrain: capsules were compiled with fewer warnings than programs	capsules/face_masks/broken/narrows.c	every capsule and program
+safety/bounds for floats	a float is converted to a whole number only when it fits	worldline3 java_math: (int)NaN is 0 in Java and undefined in C	tests/proof.sh	every capsule with a prove.c
