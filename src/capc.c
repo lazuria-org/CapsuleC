@@ -766,7 +766,7 @@ static int record(const char *src) {
 int main(int argc, char **argv) {
   char src[PATH_LEN], judge_c[PATH_LEN], log[PATH_LEN];
   int json = argc > 3 && !strcmp(argv[3], "--json"), code = 2;
-  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|holdout|record|time|lab|build|repo DIR [options]\n"); return 2; }
+  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|moment|holdout|record|time|lab|build|repo DIR [options]\n"); return 2; }
   prctl(PR_SET_DUMPABLE, 0); /* wrong code crashes here all the time: a dump of each one would take longer than the judging */
   char *real = realpath(argv[2], NULL);
   if (!real) { fprintf(stderr, "capc: no folder %s\n", argv[2]); return 2; }
@@ -820,17 +820,25 @@ int main(int argc, char **argv) {
   } else if (!strcmp(argv[1], "calibrate")) code = calibrate();
   else if (!strcmp(argv[1], "mutate")) code = mutate(src);
   else if (!strcmp(argv[1], "holdout")) code = holdout(src, argc - 3, argv + 3, r);
+  else if (!strcmp(argv[1], "moment")) {
+    int save = argc > 3 && !strcmp(argv[3], "--save");
+    int first = save ? 5 : 3;
+    if (edge || argc <= first) fprintf(stderr, "capc moment DIR [--save NEW_FILE] FILE ...\n");
+    else code = moments(src, save ? argv[4] : NULL, argc - first, argv + first);
+  }
   else if (!strcmp(argv[1], "echo")) {
     int seconds = 20;
     const char *against = NULL;
     uint64_t seed = 1;
     const char *proposal = argc == 5 && !strcmp(argv[3], "--propose") ? argv[4] : NULL;
     int audit = proposal || (argc == 4 && !strcmp(argv[3], "--audit"));
-    for (int i = 3; !audit && i < argc; i += 2) {
+    for (int i = 3; !audit && i < argc;) {
+      if (!strcmp(argv[i], "--queued")) { queued = 1; i++; continue; }
       if (i + 1 < argc && !strcmp(argv[i], "--seconds")) seconds = atoi(argv[i + 1]);
       else if (i + 1 < argc && !strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], NULL, 0);
       else if (i + 1 < argc && !strcmp(argv[i], "--against")) against = argv[i + 1];
-      else { fprintf(stderr, "capc: use --audit, --propose DIR or [--against VARIANT.c] [--seconds N] [--seed N]\n"); clean(); return 2; }
+      else { fprintf(stderr, "capc: use --audit, --propose DIR or [--queued] [--against VARIANT.c] [--seconds N] [--seed N]\n"); clean(); return 2; }
+      i += 2;
     }
     if (seconds < 1) { fprintf(stderr, "capc: positive seconds required\n"); clean(); return 2; }
     code = audit ? audit_oracle(proposal) : echo(src, seconds, seed, against);

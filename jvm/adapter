@@ -1,0 +1,36 @@
+#!/bin/bash
+# Bootstrap only the optional Java oracle. Its bytecode is shared by matching checkouts.
+set -euo pipefail
+umask 077
+dir=$(realpath "$1"); shift
+here=$(cd "$(dirname "$0")" && pwd)
+test -x "${JAVA_HOME:-}/bin/javac" && test -f "$dir/oracle/java.sh" || { echo 'need JAVA_HOME and oracle/java.sh' >&2; exit 3; }
+root=${CAPC_JVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/capsule-c/jvm}
+mkdir -p "$root"
+root=$(realpath "$root")
+classpath= sourcepath= deps=()
+source "$dir/oracle/java.sh"
+adapter=$dir/oracle/$main.java
+key=$({
+  printf 'bridge-v1\n%s\n' "$name"
+  for f in "$0" "$here/OracleQueue.java" "$adapter" "$dir/oracle/java.sh" "$JAVA_HOME/release" "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/java"; do sha256sum < "$f"; done
+  if [ -n "$classpath" ]; then sha256sum < "$classpath"; fi
+  for path in "${deps[@]}"; do (cd "$path"; find . -type f -name '*.java' -print0 | LC_ALL=C sort -z | xargs -0r sha256sum); done
+} | sha256sum | cut -d' ' -f1)
+base=$root/$key
+if [ ! -r "$base/identity" ]; then
+  (
+    flock -x 9
+    [ ! -r "$base/identity" ] || exit 0
+    stage=$(mktemp -d "$root/.classes-XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    mkdir "$stage"/{bridge,classes,pending,results}
+    "$JAVA_HOME/bin/javac" -nowarn -proc:none -d "$stage/classes" -cp "${classpath:-$stage/classes}" \
+      -sourcepath "${sourcepath:-$stage/classes}" "$adapter"
+    "$JAVA_HOME/bin/javac" -proc:none -d "$stage/bridge" "$here/OracleQueue.java"
+    code=$(cd "$stage/classes"; find . -name '*.class' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-32)
+    printf '%s, classes sha256 %s\n' "$name" "$code" > "$stage/identity"
+    mv -T "$stage" "$base"
+  ) 9>"$base.lock"
+fi
+exec "$JAVA_HOME/bin/java" -Xmx256m "-Djava.io.tmpdir=${CAPC_JVM_TMP:-/dev/shm}" -cp "$base/bridge:$base/classes${classpath:+:$classpath}" OracleQueue "$base" "$main" "$@"

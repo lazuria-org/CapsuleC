@@ -4,6 +4,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 export CAPC_HOME="$here"
 case ${1:-} in
+  queue) shift; exec bash "$here/jvm/adapter" "$@" ;;
   self) shift; exec bash "$here/tests/self.sh" "$@" ;;
   bench) shift; exec python3 "$here/tests/worktrees.py" "$@" ;;
 esac

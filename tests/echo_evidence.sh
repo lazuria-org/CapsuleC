@@ -28,6 +28,15 @@ identity = b'python split, version 1'
 PY
 cp "$D"/*.bin "$W/"
 unchanged() { cmp "$W/cases.bin" "$D/cases.bin"; cmp "$W/echo.bin" "$D/echo.bin"; }
+printf 'one two' > "$W/input.moment"
+run 0 moment "$D" --save "$W/new.bin" "$W/input.moment"
+cmp "$W/new.bin" "$D/cases.bin"
+run 2 moment "$D" --save "$W/new.bin" "$W/input.moment"
+NO_ORACLE=1 run 2 moment "$D" "$W/input.moment"
+truncate -s 65537 "$W/huge"
+run 2 moment "$D" "$W/huge"
+unchanged
+echo '+ moment replay agrees, refuses overwrites, oversized input and missing oracle'
 run 0 echo "$D" --audit
 NO_ORACLE=1 run 2 echo "$D" --audit
 unchanged

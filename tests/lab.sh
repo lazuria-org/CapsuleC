@@ -10,16 +10,16 @@ printf '%s\nvoid face_masks(const uint8_t *b, uint32_t *f) { for (volatile int i
 printf '%s\nvoid face_masks(const uint8_t *b, uint32_t *f) { *(volatile int *)8 = 1; }\n' "$H" > "$W/ideas/crashes.c"
 printf '%s\nvoid face_masks(const uint8_t *b, uint32_t *f) { f[0] = ; }\n' "$H" > "$W/ideas/typo.c"
 sed 's|\.\./capsule.h|capsule.h|' $D/broken/raw_syscall.c > "$W/ideas/escapes.c"
-./capc lab $D --from "$W/ideas" --judge-only > "$W/out"; cat "$W/out"
+./capc lab $D --from "$W/ideas" --judge-only > "$W/out" & first=$!; wait "$first"; cat "$W/out"
 ok "the good idea passes beside four hostile ones" 'grep -q "1 of 5 ideas pass" "$W/out"'
 ok "each hostile idea has its own reason" 'grep -q "hangs.c.*did not finish" "$W/out" && grep -q "crashes.c.*crashed" "$W/out" && grep -q "typo.c.*build:" "$W/out" && grep -q "escapes.c.*sandbox" "$W/out"'
 ok "nothing escaped" '! ls /dev/shm/capsule-escape 2>/dev/null'
-./capc lab $D --judge-only --chaos > "$W/chaos"; grep '^1' "$W/chaos"
+./capc lab $D --judge-only --chaos > "$W/chaos" & second=$!; wait "$second"; grep '^1' "$W/chaos"
 ok "every idea is judged while workers are killed" 'grep -q "160 of 160 ideas pass" "$W/chaos" && grep -q "lost and replaced" "$W/chaos"'
 mkdir "$W/live"
 ./capc lab $D --from "$W/live" --live --judge-only > "$W/log" 2>&1 & p=$!
 sleep 1; cp $D/face_masks.c "$W/live/a.c"; sleep .4; sed 's|\.\./capsule.h|capsule.h|' $D/broken/last_column.c > "$W/live/a.c"; sleep .4; cp $D/face_masks.c "$W/live/a.c"; sleep .4
 kill -TERM $p; wait $p 2>/dev/null; cat "$W/log"
 ok "a new version enters without a restart, right, wrong, right" '[ "$(grep -c "+ a.c" "$W/log")" = 2 ] && [ "$(grep -c "x a.c" "$W/log")" = 1 ]'
-ok "no temporary files stay" '! ls -d /dev/shm/capc-[0-9]* 2>/dev/null'
+ok "no temporary files stay" '! compgen -G "/dev/shm/capc-$first-*" && ! compgen -G "/dev/shm/capc-$second-*" && ! compgen -G "/dev/shm/capc-$p-*"'
 exit $bad

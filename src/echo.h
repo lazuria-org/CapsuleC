@@ -149,16 +149,19 @@ static void echoes(const char *so, report *out) {
   r->ms = now_ms() - t;
 }
 
+static int queued;
+
 /* Asks the oracle everything at once. 1: it answered; 0: there is none here; -1: it failed. */
 static int ask(const blob *s, int n, blob *answer, blob *source) {
   char in[PATH_LEN], out[PATH_LEN], script[PATH_LEN], log[PATH_LEN], l[400];
   text(in, "%s/situations", tmp), text(out, "%s/answers", tmp), text(script, "%s/oracle/ask.sh", dir), text(log, "%s/ask.log", tmp);
-  if (access(script, R_OK)) return 0;
+  if (!queued && access(script, R_OK)) return 0;
   FILE *f = fopen(in, "wb");
   if (!f) return -1;
   for (int i = 0; i < n; i++) if (!write_blob(f, s[i])) { fclose(f); return -1; }
   if (fclose(f)) return -1;
-  const int code = RUN(log, 120, "bash", script, in, out);
+  const int code = queued ? RUN(log, 120, "bash", text(script, "%s/jvm/adapter", harness), dir, "exchange", in, out)
+                          : RUN(log, 120, "bash", script, in, out);
   if (code == 3) return 0;
   f = code ? NULL : fopen(out, "rb");
   if (!f) { line_with(log, "", l, sizeof l), printf("  the oracle failed (%d): %s\n", code, l); return -1; }
@@ -229,6 +232,63 @@ static blob answer_of(const cap_judge *e, const char *symbol, const char *so, bl
   if (b.p) memcpy(b.p, out, *n); else b.n = 0;
   munmap(out, ANSWER), munmap(n, 4);
   return b;
+}
+
+/* A moment is raw input. Compare the linked C graph with a fresh answer.
+ * A seed set can only be published at a new path for review. */
+static int moments(const char *src, const char *dest, int count, char **paths) {
+  static blob inputs[KEPT], answers[KEPT];
+  blob source;
+  char so[PATH_LEN], log[PATH_LEN];
+  const cap_judge *j = load_judge();
+  if (!j || !j->answer || count <= 0 || count > KEPT || read_kept() < 0) return 2;
+  for (int i = 0; i < count; i++) {
+    FILE *f = fopen(paths[i], "rb");
+    char *p = malloc(KEPT_ROOM + 1);
+    if (!f || !p) { perror(paths[i]); return 2; }
+    size_t n = fread(p, 1, KEPT_ROOM + 1, f);
+    int bad = ferror(f) || n > KEPT_ROOM;
+    fclose(f);
+    if (bad) { fprintf(stderr, "invalid or oversized moment: %s\n", paths[i]); return 2; }
+    inputs[i] = (blob){(uint32_t)n, p};
+  }
+  if (ask(inputs, count, answers, &source) != 1) { fprintf(stderr, "? oracle unavailable\n"); return 2; }
+  for (int k = 0; k < 2; k++) if (kept_by[k].n && !same_blob(kept_by[k], source)) {
+    fprintf(stderr, "? oracle identity changed\n");
+    return 2;
+  }
+  if (build_tcc(src, text(so, "%s/moment.so", tmp), text(log, "%s/moment.log", tmp))) return 1;
+  int wrong = 0;
+  for (int i = 0; i < count; i++) {
+    blob got = answer_of(j, j->symbol, so, inputs[i]);
+    int match = same_blob(got, answers[i]);
+    for (int k = 0; k < kept; k++)
+      if (same_blob(inputs[i], kept_s[k]) && kept_a[k].n && !same_blob(answers[i], kept_a[k])) match = 0;
+    printf("%c %s  C ", match ? '+' : 'x', paths[i]), show_text(got.p, got.n, 100);
+    printf("  oracle "), show_text(answers[i].p, answers[i].n, 100), putchar('\n');
+    wrong += !match;
+    free(got.p);
+  }
+  printf("answered by %s\n", source.p);
+  if (wrong) return 1;
+  if (references_changed()) return 2;
+  if (dest) {
+    char stage[PATH_LEN];
+    text(stage, "%s.XXXXXX", dest);
+    int fd = mkstemp(stage);
+    if (fd < 0) { perror(dest); return 2; }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(stage); return 2; }
+    int ok = write_blob(f, source);
+    for (int i = 0; ok && i < count; i++) ok = write_blob(f, inputs[i]) && write_blob(f, answers[i]);
+    if (fclose(f) || !ok || link(stage, dest)) {
+      fprintf(stderr, "cannot create new review file %s\n", dest);
+      unlink(stage);
+      return 2;
+    }
+    unlink(stage);
+  }
+  return 0;
 }
 
 /* -- The search ------------------------------------------------------------------------------------------------------ */
