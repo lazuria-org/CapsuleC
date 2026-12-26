@@ -5,10 +5,12 @@
  *   capc calibrate DIR  each broken example must be rejected by the criterion it names
  *   capc mutate DIR     breaks the challenger one token at a time and lists what nobody noticed
  *   capc shape DIR      every decision must change an answer or save time [--src FILE] [--quiet]
+ *   capc echo DIR       looks for situations that tell the challenger from its defects, and asks the oracle [--seconds N] [--seed N]
  *   capc record DIR     stores the measured time as the record of this CPU
  *   capc lab DIR        judges and times every idea in DIR/lab at once [--prove] [--live] [--judge-only] [--chaos] [-j N] [--from IDEAS] */
 #define _GNU_SOURCE
 #include "../include/capsule.h"
+#include "../include/echo_text.h"
 #include "sandbox.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -17,6 +19,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,21 +179,33 @@ static void starve(const char *so, report *out) {
   else set(r, "memory/refuses", "Compared", CAP_PASS, "too little memory %d times: refused, nothing written outside; %d times it was enough", refused, finished);
 }
 
+static void echoes(const char *so, report *out); /* echo.h */
+static int brief; /* one failure is enough: for planted defects */
+
+static int build_tcc(const char *src, const char *so, const char *log) {
+  char tcc[PATH_LEN], lib[PATH_LEN];
+  text(tcc, "%s/usr/bin/tcc", tools), text(lib, "-B%s/usr/lib/x86_64-linux-gnu/tcc", tools);
+  char *argv[8 + 8] = {tcc, lib, "-shared", "-o", (char *)so, (char *)src};
+  for (int i = 0; i < 8 && *uses[i]; i++) argv[6 + i] = uses[i];
+  return run(log, 10, argv);
+}
+
 static int fast(const char *src, const char *id, report *out) {
-  char so[PATH_LEN], log[PATH_LEN], tcc[PATH_LEN], lib[PATH_LEN];
+  char so[PATH_LEN], log[PATH_LEN];
   double t = now_ms();
   text(so, "%s/%s.so", tmp, id), text(log, "%s/%s.log", tmp, id);
-  text(tcc, "%s/usr/bin/tcc", tools), text(lib, "-B%s/usr/lib/x86_64-linux-gnu/tcc", tools);
   memset(out, 0, sizeof *out);
-  char *argv[8 + 8] = {tcc, lib, "-shared", "-o", so, (char *)src};
-  for (int i = 0; i < 8 && *uses[i]; i++) argv[6 + i] = uses[i];
-  if (run(log, 10, argv)) {
+  if (build_tcc(src, so, log)) {
     char e[300];
     line_with(log, "error", e, sizeof e);
     set(&out->r[out->count++], "build", "Inspected", CAP_FAIL, "%s", e);
   } else {
     double built = now_ms() - t;
-    judge(so, out, 5), starve(so, out);
+    judge(so, out, 5);
+    int bad = 0;
+    for (int i = 0; i < out->count; i++) bad += out->r[i].verdict != CAP_PASS;
+    if (!brief || !bad) echoes(so, out);
+    if (!brief || (!bad && out->r[out->count - 1].verdict == CAP_PASS)) starve(so, out);
     result *r = &out->r[out->count++];
     set(r, "build", "Inspected", CAP_PASS, "TinyCC");
     r->ms = built;
@@ -238,15 +253,23 @@ static void check_sanitizers(const char *src, result *r) {
   char *real = realpath(dir, NULL);
   FILE *f = fopen(main_c, "w");
   if (!real || !f) { set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
-  fprintf(f, "#include \"%s/../../include/capsule.h\"\n#include \"%s/capsule.h\"\n"
+  fprintf(f, "#include <stdio.h>\n#include <stdlib.h>\n#include \"%s/../../include/capsule.h\"\n#include \"%s/capsule.h\"\n"
              "#define SANDBOX_SANITIZER\n#include \"%.*s/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
              "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
-             "for (size_t i = 0; i < j->count; i++) j->checks[i].check((cap_fn)%s, w, sizeof w); return 0; }\n", real, real, (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__, name);
+             "for (size_t i = 0; i < j->count; i++) j->checks[i].check((cap_fn)%s, w, sizeof w);\n", real, real, (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__, name);
+  char echo_c[PATH_LEN], kept_[PATH_LEN];
+  const int echoing = !access(text(echo_c, "%s/echo.c", dir), R_OK);
+  if (echoing && !access(text(kept_, "%s/echo.bin", real), R_OK)) /* each situation in a piece of its own size */
+    fprintf(f, "FILE *k = fopen(\"%s\", \"rb\"); unsigned n; int part = 0; char *out = malloc(1 << 20); const cap_echo *e = capsule_echo();\n"
+               "for (; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) return 9; if (part %% 2) e->answer((cap_fn)%s, s, n, out, 1 << 20); free(s); }\n", kept_, name);
+  fputs("return 0; }\n", f);
   free(real);
   fclose(f);
   setenv("ASAN_OPTIONS", "detect_leaks=0:symbolize=0", 1), setenv("UBSAN_OPTIONS", "symbolize=0", 1);
-  char *build[8 + 12] = {"clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", main_c, judge_c, (char *)src, "-o", exe};
-  for (int i = 0; i < 8 && *uses[i]; i++) build[11 + i] = uses[i];
+  char *build[8 + 13] = {"clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", main_c, judge_c, (char *)src, "-o", exe};
+  int parts = 11;
+  for (int i = 0; i < 8 && *uses[i]; i++) build[parts++] = uses[i];
+  if (echoing) build[parts++] = echo_c;
   int bad = run(log, 60, build);
   if (bad) { set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers"); return; }
   bad = RUN(log, 60, exe);
@@ -404,7 +427,7 @@ static int full(const char *src, report *all, int timing, int proof) {
   const int tasks = proof ? 5 : 4;
   for (int i = 0; i < tasks; i++) if ((p[i] = fork()) == 0) { task[i](src, &side->r[i]); _exit(0); }
   if (build_clang(src, text(so, "%s/full.so", tmp))) memset(all, 0, sizeof *all);
-  else judge(so, all, 20), starve(so, all);
+  else judge(so, all, 20), starve(so, all), echoes(so, all);
   for (int i = 0; i < tasks; i++) waitpid(p[i], NULL, 0), all->r[all->count++] = side->r[i];
   set(&all->r[all->count++], "portability/same-result", "Compared", CAP_UNRESOLVED, "ran on Linux x64 only; Windows, macOS and ARM never ran it");
   if (timing) { /* last and alone: the others would disturb it */
@@ -499,52 +522,67 @@ static int find_mutants(const char *s, mutant *m, int max) {
   return n;
 }
 
-static int mutate(const char *src) {
-  static char s[1 << 18];
-  static mutant m[4096];
+static int put_mutant(const char *path, const char *s, const mutant *m) {
+  char *real = realpath(dir, NULL);
+  FILE *o = fopen(path, "w");
+  if (!o || !real) return 0;
+  fprintf(o, "#include \"%s/capsule.h\"\n", real), free(real);
+  for (int k = 0; k < m->at; k++) if (strncmp(s + k, "#include \"capsule.h\"", 20)) fputc(s[k], o); else k += 19;
+  fprintf(o, "%s%s", m->to, s + m->at + m->len);
+  return !fclose(o);
+}
+
+static void show_mutant(const char *s, const mutant *m) {
+  int a = m->at, b = m->at;
+  while (a > 0 && s[a - 1] != '\n') a--;
+  while (s[b] && s[b] != '\n') b++;
+  printf("  ? line %d: `%.*s` -> `%s` unnoticed in: %.*s\n", m->line, m->len, s + m->at, m->to, b - a, s + a);
+}
+
+/* Plants every defect; survived[i] says that nobody noticed number i. */
+static int plant(const char *src, char *s, size_t room, mutant *m, int max, char **survived) {
   FILE *f = fopen(src, "r");
-  size_t len = f ? fread(s, 1, sizeof s - 1, f) : 0;
+  size_t len = f ? fread(s, 1, room - 1, f) : 0;
   if (f) fclose(f);
   s[len] = 0;
-  int n = find_mutants(s, m, 4096), alive = 0;
-  char *survived = shared((size_t)n + 1);
-  double t = now_ms();
+  int n = find_mutants(s, m, max);
+  *survived = shared((size_t)n + 1);
   for (int w = 0; w < JOBS; w++)
     if (fork() == 0) {
       report *r = shared(sizeof *r);
-      char path[PATH_LEN], id[32], inc[PATH_LEN];
+      brief = 1;
+      char path[PATH_LEN], id[32];
       snprintf(id, sizeof id, "m%d", w), text(path, "%s/m%d.c", tmp, w);
-      char *real = realpath(dir, NULL);
       for (int i = w; i < n; i += JOBS) {
-        FILE *o = fopen(path, "w");
-        if (!o || !real) _exit(1);
-        fprintf(o, "#include \"%s\"\n", text(inc, "%s/capsule.h", real));
-        for (int k = 0; k < m[i].at; k++) if (strncmp(s + k, "#include \"capsule.h\"", 20)) fputc(s[k], o); else k += 19;
-        fprintf(o, "%s%s", m[i].to, s + m[i].at + m[i].len);
-        fclose(o);
-        survived[i] = !fast(path, id, r);
+        if (!put_mutant(path, s, &m[i])) _exit(1);
+        (*survived)[i] = !fast(path, id, r);
       }
       _exit(0);
     }
   while (wait(NULL) > 0) {}
-  for (int i = 0; i < n; i++)
-    if (survived[i]) {
-      int a = m[i].at, b = m[i].at;
-      while (a > 0 && s[a - 1] != '\n') a--;
-      while (s[b] && s[b] != '\n') b++;
-      printf("  ? line %d: `%.*s` -> `%s` unnoticed in: %.*s\n", m[i].line, m[i].len, s + m[i].at, m[i].to, b - a, s + a), alive++;
-    }
+  return n;
+}
+
+static int mutate(const char *src) {
+  static char s[1 << 18];
+  static mutant m[4096];
+  char *survived;
+  double t = now_ms();
+  int n = plant(src, s, sizeof s, m, 4096, &survived), alive = 0;
+  for (int i = 0; i < n; i++) if (survived[i]) show_mutant(s, &m[i]), alive++;
   printf("mutation: %d of %d planted defects noticed in %.0f ms\n", n - alive, n, now_ms() - t);
   return alive > 0;
 }
 
+#include "echo.h"
 #include "lab.h"
 #include "shape.h"
 
 int main(int argc, char **argv) {
-  char src[PATH_LEN], judge_c[PATH_LEN], log[PATH_LEN];
+  char src[PATH_LEN], judge_c[PATH_LEN], echo_c[PATH_LEN], log[PATH_LEN];
   int json = argc > 3 && !strcmp(argv[3], "--json"), code = 2;
-  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|record|lab DIR [options]\n"); return 2; }
+  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|record|lab DIR [options]\n"); return 2; }
+  prctl(PR_SET_DUMPABLE, 0); /* wrong code crashes here all the time: a dump of each one would take longer than the judging */
   snprintf(dir, sizeof dir, "%s", argv[2]);
   while (*dir && dir[strlen(dir) - 1] == '/') dir[strlen(dir) - 1] = 0;
   snprintf(name, sizeof name, "%s", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
@@ -560,8 +598,10 @@ int main(int argc, char **argv) {
   for (int i = 0; list && i < 8 && fscanf(list, "%63s", used) == 1; i++) text(uses[i], "%s/../%s/%s.c", dir, used, used);
   if (list) fclose(list);
   text(log, "%s/judge.log", tmp);
-  char *build[8 + 13] = {"clang", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-shared", "-fPIC", judge_c, "-o", judge_so};
-  for (int i = 0; i < 8 && *uses[i]; i++) build[11 + i] = uses[i];
+  char *build[8 + 14] = {"clang", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-shared", "-fPIC", judge_c, "-o", judge_so};
+  int parts = 11;
+  for (int i = 0; i < 8 && *uses[i]; i++) build[parts++] = uses[i];
+  if (!access(text(echo_c, "%s/echo.c", dir), R_OK)) build[parts++] = echo_c;
   if (run(log, 60, build)) {
     char e[300];
     line_with(log, "error", e, sizeof e);
@@ -580,6 +620,12 @@ int main(int argc, char **argv) {
     for (int i = 0; !code && i < r->count; i++) if (r->r[i].verdict == CAP_UNRESOLVED) code = 2;
   } else if (!strcmp(argv[1], "calibrate")) code = calibrate();
   else if (!strcmp(argv[1], "mutate")) code = mutate(src);
+  else if (!strcmp(argv[1], "echo")) {
+    int seconds = 20;
+    uint64_t seed = 1;
+    for (int i = 3; i + 1 < argc; i += 2) if (!strcmp(argv[i], "--seconds")) seconds = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], NULL, 0);
+    code = echo(src, seconds, seed);
+  }
   else if (!strcmp(argv[1], "record")) {
     char so[PATH_LEN], model[200], path[PATH_LEN];
     double m[2] = {0, 0};

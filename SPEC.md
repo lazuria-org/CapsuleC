@@ -20,7 +20,7 @@ we intend to show it, and what would count against it.
 - A new model checker, fuzzer or mutation engine. The harness drives existing ones.
 - A guarantee equal to safe Rust. Section 10 lists the gaps.
 - Porting working Rust code for its own sake.
-- Judging other languages. C is the focus. Rust and Goose appear only as rivals in section 12.
+- Judging other languages. C is the focus. Rust and Goose appear only as rivals in section 13.
 
 ## 2. Rules that hold everywhere
 
@@ -221,7 +221,23 @@ may only compute, dead workers replaced and their idea tried again, and new vers
 the rest runs. It does not copy lightweight processes: in C, only the operating system can contain a wrong pointer.
 Builds stay in memory. Timing runs alone, never beside other work.
 
-## 10. Known limits
+## 10. Echo Chamber
+
+The Lab adds implementations (columns). The Echo Chamber adds situations (rows). `capc echo` works like this:
+
+1. Plant defects in the challenger and keep those the judge does not notice.
+2. Vary **moments** (known situations) at random into **echoes**. The challenger hears each one twice, in opposite orders, so code that depends on leftover memory or on earlier calls is caught.
+3. When an echo tells the challenger from a defect, cut it to its shortest form and keep it. Of all of these, keep the fewest that tell every defect apart. An echo that teaches nothing is dropped.
+4. Ask the oracle about the kept echoes, about every older one, and about up to 300 where nobody disagreed. The sample finds errors that no planted defect points at.
+5. Store the answers in `echo.bin` with the identity of who gave them. From then on `echo/answers` asks them on every lane.
+
+**The Chamber never decides what is right.** A crash needs no oracle. Everything else does, and without one the new
+echoes are inconclusive. If the challenger and the oracle differ, the challenger fails until it is fixed.
+
+What it does not do yet: explore several capsules together, look for unreached code, send only new questions, or tell
+a harmless defect from one it did not reach.
+
+## 11. Known limits
 
 - **Aliasing.** Two pointers to the same object can hide a use-after-free. Capsules should prefer arenas, stacks freed at scope exit, and handles.
 - **Data races.** C does not prevent them, and ThreadSanitizer sees only races that happen. Following Goose, tasks share no memory by default: they receive their data and write only their own output. Shared state must be declared.
@@ -230,13 +246,13 @@ Builds stay in memory. Timing runs alone, never beside other work.
 - **Floating point.** `BIT_EXACT` needs contraction off, no fast-math, and our own math functions where the system's may differ.
 - **The harness itself can be wrong.** Calibration lowers that risk and does not remove it.
 
-## 11. Pilots
+## 12. Pilots
 
 1. **Face masks**, a 32x32x32 chunk. Integer only, small, with an obvious reference. It exercises the whole line.
 2. **Lazuli.** Its recompiled engine matches 82 of 82 recorded server cases and takes 1.39x the JVM's tick time on average. Worldline judges. The capsule is chosen by a profile, and only from code that outlives the handwritten engine.
 3. **A new Worldline verifier**, which must reach the same verdict as the current one on its 51 sealed entries and reject tampered copies.
 
-## 12. Proving it works
+## 13. Proving it works
 
 The goal is to show that C, behind a judge that is hard to fool, is a practical language for agents. Four
 claims, each with a result that would support it and one that would count against it:
@@ -257,7 +273,7 @@ Rules that keep the answer honest:
 - A failed attempt is a reason to fix and try again. The threshold does not move to fit the result.
 - If only the third claim fails, the harness still stands, and it judges Rust as well as C.
 
-## 13. Prior art
+## 14. Prior art
 
 | Project | What it covers | What we take |
 | --- | --- | --- |
@@ -270,9 +286,9 @@ Rules that keep the answer honest:
 | [Mull](https://github.com/mull-project/mull) | mutation for C and C++ | a candidate mutation engine |
 | [`-fbounds-safety`](https://clang.llvm.org/docs/BoundsSafety.html) | bounds annotations enforced by Clang | annotation names, if they fit |
 
-## 14. Open questions
+## 15. Open questions
 
-1. Thresholds for the third claim in section 12: how much faster, how much less disk?
+1. Thresholds for the third claim in section 13: how much faster, how much less disk?
 2. Contract syntax: our macros, or CBMC's contract syntax directly?
 3. How a running host migrates its state when a layout changes.
 4. First targets: Linux x64 and Windows x64, with macOS declared and `unresolved`?
