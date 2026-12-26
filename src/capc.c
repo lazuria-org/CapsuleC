@@ -82,6 +82,7 @@ static int run(const char *log, unsigned seconds, char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
     prctl(PR_SET_PDEATHSIG, SIGKILL); /* never outlives who asked for it */
+    setpgid(0, 0);
     int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     dup2(fd, 1), dup2(fd, 2);
     alarm(seconds);
@@ -90,6 +91,7 @@ static int run(const char *log, unsigned seconds, char *const argv[]) {
   }
   int st = 0;
   if (p < 0 || waitpid(p, &st, 0) < 0) return 127;
+  kill(-p, SIGKILL); /* nor does what it started: a judge that ran out of time leaves a stuck program behind */
   return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
 }
 #define RUN(log, seconds, ...) run(log, seconds, (char *const[]){__VA_ARGS__, NULL})
