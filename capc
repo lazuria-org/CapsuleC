@@ -2,15 +2,20 @@
 # Builds the runner once per version of its source, in memory, and runs it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-# The runner locates its includes via __FILE__, so a different checkout needs its own runner.
-key=$({ printf '%s\n' "$here"; cat "$here"/src/* "$here"/include/capsule_c/*; } | sha256sum | cut -c1-16)
-bin=/dev/shm/capc-bin-$(id -u)-$key
+export CAPC_HOME="$here"
+case ${1:-} in
+  self) shift; exec bash "$here/tests/self.sh" "$@" ;;
+  bench) shift; exec python3 "$here/tests/worktrees.py" "$@" ;;
+esac
+key=$(cd "$here"; { clang --version; sha256sum capc src/* include/capsule_c/*; } | sha256sum | cut -c1-24)
+bin=${CAPC_BIN_DIR:-/dev/shm}/capc-bin-$(id -u)-$key
 if [ ! -x "$bin" ]; then
   (
     flock -x 9
     [ ! -x "$bin" ] || exit 0
     trap 'rm -f "$bin.$$"' EXIT
-    clang -O2 -Wall -Wextra -Werror "$here/src/capc.c" -rdynamic -lm -o "$bin.$$"
+    cd "$here"
+    clang -O2 -Wall -Wextra -Werror src/capc.c -rdynamic -lm -o "$bin.$$"
     mv "$bin.$$" "$bin"
   ) 9>"$bin.lock"
 fi

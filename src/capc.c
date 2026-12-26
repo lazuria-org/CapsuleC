@@ -38,6 +38,7 @@ enum { MAX_RESULTS = 64, JOBS = 8, PATH_LEN = 512, MAX_USES = 24, FLAGS = 24 };
 typedef struct { char id[40], seal[24], why[400]; int verdict; double ms; } result;
 typedef struct { int count, current; result r[MAX_RESULTS]; } report;
 
+static const char *harness;
 static char dir[256], name[64], tmp[128], tools[256], judge_so[PATH_LEN];
 static char include_harness[PATH_LEN], include_own[PATH_LEN]; /* -I flags */
 static char uses[MAX_USES][PATH_LEN]; /* folders of the capsules this one is built on, read from its #include lines */
@@ -353,7 +354,7 @@ static void check_sanitizers(const char *src, result *r) {
   FILE *f = fopen(main_c, "w");
   if (!f) { set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
   fprintf(f, "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stdio.h>\n#include <capsule_c/judge.h>\n"
-             "#define SANDBOX_SANITIZER\n#include \"%.*s/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
+             "#define SANDBOX_SANITIZER\n#include \"%s/src/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
              "cap_fn cap_symbol(const char *s) { cap_fn f; *(void **)&f = dlsym(RTLD_DEFAULT, s); return f; }\n"
              "static void hear(const cap_judge *j, const char *path) { /* each situation in a piece of its own size */\n"
              "FILE *k = fopen(path, \"rb\"); unsigned n; char *out = malloc(1 << 20);\n"
@@ -361,7 +362,7 @@ static void check_sanitizers(const char *src, result *r) {
              "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
              "for (size_t i = 0; i < j->count; i++) if (j->checks[i].check(cap_symbol(j->symbol), w, sizeof w) == CAP_FAIL) return puts(w), 8;\n"
              "if (j->answer) hear(j, \"%s/cases.bin\"), hear(j, \"%s/echo.bin\");\nreturn 0; }\n",
-          (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__, dir, dir);
+          harness, dir, dir);
   fclose(f);
   int bad = BUILD(log, 60, "clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, (char *)src, "-o", exe);
   if (bad) { line_with(log, "error", e, sizeof e), set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers: %s", e); return; }
@@ -769,13 +770,21 @@ int main(int argc, char **argv) {
   if (!real) { fprintf(stderr, "capc: no folder %s\n", argv[2]); return 2; }
   snprintf(dir, sizeof dir, "%s", real), free(real);
   snprintf(name, sizeof name, "%s", strrchr(dir, '/') + 1);
-  text(include_harness, "-I%.*s/../include", (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__), text(include_own, "-I%s", dir);
+  harness = getenv("CAPC_HOME");
+  if (!harness || *harness != '/') { fprintf(stderr, "use the capc launcher\n"); return 2; }
+  text(include_harness, "-I%s/include", harness), text(include_own, "-I%s", dir);
   const char *t = getenv("CAPC_TOOLS");
   snprintf(tools, sizeof tools, "%s%s", t ? t : getenv("HOME"), t ? "" : "/.cache/capsule-c/tools/root");
   sweep();
   snprintf(tmp, sizeof tmp, "/dev/shm/capc-%d-XXXXXX", (int)getpid()); /* memory, not the disk */
   if (!mkdtemp(tmp)) { perror("mkdtemp"); return 2; }
-  if (!strcmp(argv[1], "repo")) { code = repo(argc > 4 && !strcmp(argv[3], "--commit") ? argv[4] : NULL), clean(); return code; }
+  if (!strcmp(argv[1], "repo")) {
+    const char *option = argc > 3 ? argv[3] : "";
+    if (argc == 3 || (argc == 4 && (!strcmp(option, "--release") || !strcmp(option, "--self"))))
+      code = repo(NULL, option);
+    else if (argc == 5 && !strcmp(option, "--commit")) code = repo(argv[4], option);
+    else fprintf(stderr, "capc repo DIR [--release | --commit MESSAGE_FILE]\n");
+    clean(); return code; }
   text(src, "%s/%s.c", dir, name), text(judge_c, "%s/judge.c", dir), text(judge_so, "%s/judge.so", tmp), text(log, "%s/judge.log", tmp);
   read_uses(dir), to_memory();
   text(judge_c, "%s/at%s/judge.c", tmp, dir);

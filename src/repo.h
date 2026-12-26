@@ -268,7 +268,7 @@ static int lane(const member *m, const char *command, const char *key, FILE *to)
   return pending || code != 0;
 }
 
-static int lanes(void) {
+static int lanes(int *incomplete) {
   int failed = 0;
   char list[PATH_LEN], key[MAX_CAPSULES][80];
   char *judged = shared(MAX_CAPSULES), self_[PATH_LEN];
@@ -313,14 +313,14 @@ static int lanes(void) {
     failed += !judged[i];
     char open[600] = "";
     for (char *w = strtok(said, "\n"); w; w = strtok(NULL, "\n")) if (!strncmp(w, "  ? ", 4)) snprintf(open + strlen(open), sizeof open - strlen(open), "%s%s", *open ? ", " : "", w + 4); else puts(w);
-    if (*open) printf("  ? not judged: %s\n", open);
+    if (*open) (*incomplete)++, printf("  ? not judged: %s\n", open);
   }
   return failed;
 }
 
 static int by_path(const void *a, const void *b) { return strcmp(((const member *)a)->at, ((const member *)b)->at); }
 
-static int repo(const char *message) {
+static int repo(const char *message, const char *option) {
   char log[PATH_LEN], l[240];
   double t = now_ms();
   snprintf(root, sizeof root, "%s", dir), files = shared(MAX_FILES * sizeof *files);
@@ -339,9 +339,26 @@ static int repo(const char *message) {
   }
   if (f) fclose(f);
   qsort(members, (size_t)member_count, sizeof *members, by_path);
+  if (!strcmp(option, "--self")) {
+    for (int i = 0; i < file_count; i++) {
+      const char *file = files[i], *ext = strrchr(file, '.');
+      if (!ext || (strcmp(ext, ".c") && strcmp(ext, ".h"))) continue;
+      if (strncmp(file, "src/", 4) && strncmp(file, "include/capsule_c/", 18) && strncmp(file, "tests/", 6) &&
+          strncmp(file, "capsules/", 9) && strncmp(file, "examples/", 9)) fault("repo/known-files", "%s is loose code", file);
+    }
+    copies(), pages();
+    printf("self: %d files, %d violations\n", file_count, faults);
+    return faults != 0;
+  }
   known_files(), names(), structure(), copies(), pages();
   if (message) rules_apart(message);
-  const int rules = faults, failed = lanes();
+  int incomplete = 0;
+  const int rules = faults, failed = lanes(&incomplete);
   printf("repository: %d capsules, %d fail, %d rules broken, in %.1f s\n", member_count, failed, rules, (now_ms() - t) / 1e3);
-  return failed || rules;
+  if (failed || rules) return 1;
+  if (!strcmp(option, "--release") && (incomplete || !member_count)) {
+    printf("? release needs evidence for every criterion\n");
+    return 2;
+  }
+  return 0;
 }
