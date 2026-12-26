@@ -1,5 +1,5 @@
 #!/bin/bash
-# The two-capsule graph and the learned evidence work without the proprietary runtime.
+# The storage graph and the learned evidence work without the proprietary runtime.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d /dev/shm/storage-test-XXXXXX)
@@ -10,6 +10,14 @@ cleanup() {
 observer=
 trap cleanup EXIT
 cp -r examples/storage/capsules "$work/"
+git -C "$work" init -q
+git -C "$work" add -- capsules
+./capc repo "$work"
+status=0
+./capc repo "$work" --release > "$work/.git/release" || status=$?
+test "$status" = 2
+grep -q 'release needs evidence' "$work/.git/release"
+echo '+ the standalone graph passes local rules and stays uncertified'
 t=$work/capsules/transfer
 a=$work/capsules/allowance
 ./capc fast "$a"

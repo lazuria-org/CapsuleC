@@ -64,34 +64,20 @@ def main(folder):
         answers = bytearray()
         for _ in range(COUNT):
             left, held = map(int, framed(f).split())
-            answers.extend((left, held))
+            answers.extend(struct.pack('=II', left, held))
         if f.read(1):
             raise ValueError('extra oracle answers')
-    driver = folder/'matrix.c'
-    driver.write_text('''#include "capsule.h"
-#include <stdio.h>
-int main(void) {
-  for (unsigned s=0; s<=64; ++s)
-    for (unsigned h=0; h<=64; ++h)
-      for (unsigned r=0; r<=64; ++r) {
-        stacks out = transfer(s,h,r);
-        if (out.stock > 64 || out.held > 64 || out.stock + out.held != s + h) return 1;
-        putchar((int)out.stock);
-        putchar((int)out.held);
-      }
-  return fflush(stdout) != 0;
-}
-''')
+    driver = GRAPH/'matrix/matrix.c'
     for src in [T/'transfer.c', T/'lab/bulk.c']:
         for compiler in ('clang', 'gcc'):
             exe = folder/'matrix'
             sp.run([compiler, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', T,
                     driver, src, GRAPH/'allowance/allowance.c', '-o', exe], check=True)
             result = sp.check_output([exe], timeout=5)
-            if len(result) != COUNT * 2:
+            if len(result) != COUNT * 8:
                 raise ValueError('incomplete C output')
             if result != answers:
-                i = next(i//2 for i,(a,b) in enumerate(zip(result, answers)) if a != b)
+                i = next(i//8 for i,(a,b) in enumerate(zip(result, answers)) if a != b)
                 raise ValueError(f'{compiler} {src.name} mismatch at {i//4225} {i//65%65} {i%65}')
             print(f'+ {compiler} {src.name} {COUNT}/{COUNT}', flush=True)
 

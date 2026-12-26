@@ -1,4 +1,4 @@
-# One transfer, two capsules
+# A transfer between two stacks
 
 `transfer` asks `allowance` how much room remains in a compatible stack. Each Moment contains three bytes
 in the order **stock, held, request**. The domain is 0 through 64. For arbitrary Echo inputs each byte is
@@ -8,6 +8,12 @@ The four named Moments start the experiment. Six learned cases are stored with t
 A new chest is created per question. The local server supplies the stack limit, withdrawal and remaining stock.
 The adapter caps the request by available room and combines the returned items with the held stack.
 This last policy belongs to the experiment. Player interaction, multiple slots, item types and mods are outside it.
+
+The third capsule, [matrix](capsules/matrix/matrix.c), calls the two linked functions across the whole domain.
+It emits a pair of native 32-bit counts for each input. Its offline judge checks the output row by row,
+including a full output device and a final buffered write that does not fit. The storage test puts all
+three capsules in a temporary repository. Local validation passes. Release validation remains open for
+cross-platform runs, performance records, mutation evidence for allowance and additional matrix checks.
 
 ## Reproduce from the Capsule C root
 

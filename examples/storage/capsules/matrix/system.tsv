@@ -1,0 +1,3 @@
+stdout	destination of the result rows
+fwrite	writes a pair of stack counts
+fflush	reports a failed final write
