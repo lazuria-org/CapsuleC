@@ -132,6 +132,7 @@ static void with_uses(char **argv, int n) {
   argv[n++] = include_own, argv[n++] = include_harness;
   for (int i = 0; i < use_count; i++) argv[n++] = text(source[i], "%s/at%s/%s.c", home, uses[i], strrchr(uses[i], '/') + 1);
 }
+#define MATH "-Wl,--no-as-needed", "-lm" /* before the files that use it */
 #define BUILD(log, seconds, ...) ({ \
   char *argv_[FLAGS + MAX_USES] = {__VA_ARGS__}; \
   int n_ = 0; \
@@ -251,7 +252,7 @@ static int brief; /* one failure is enough: for planted defects */
 static int build_tcc(const char *src, const char *so, const char *log) {
   char tcc[PATH_LEN], lib[PATH_LEN];
   text(tcc, "%s/usr/bin/tcc", tools), text(lib, "-B%s/usr/lib/x86_64-linux-gnu/tcc", tools);
-  if (edge) return BUILD(log, 30, "clang", "-O0", "-w", "-pthread", "-o", (char *)so, (char *)src);
+  if (edge) return BUILD(log, 30, "clang", "-O0", "-w", "-pthread", MATH, "-o", (char *)so, (char *)src);
   return BUILD(log, 10, tcc, lib, "-shared", "-o", (char *)so, (char *)src);
 }
 
@@ -356,7 +357,7 @@ static void sanitize(const char *src, const sanitizer *k, result *r) {
   setenv("ASAN_OPTIONS", "detect_leaks=0:symbolize=0", 1), setenv("UBSAN_OPTIONS", "symbolize=0", 1), setenv("MSAN_OPTIONS", "symbolize=0", 1);
   if (edge) {
     report *said = shared(sizeof *said);
-    if (BUILD(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-pthread", "-o", exe, (char *)src)) { set(r, k->id, "Compared", CAP_UNRESOLVED, "does not build with sanitizers"); return; }
+    if (BUILD(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-pthread", MATH, "-o", exe, (char *)src)) { set(r, k->id, "Compared", CAP_UNRESOLVED, "does not build with sanitizers"); return; }
     judge_edge(exe, said), set(r, k->id, "Compared", CAP_PASS, "%s", k->clean);
     for (int i = 0; i < said->count; i++) if (said->r[i].verdict == CAP_FAIL) set(r, k->id, "Compared", CAP_FAIL, "%s: %.200s", said->r[i].id, said->r[i].why);
     return;
@@ -592,7 +593,7 @@ static void print(const report *a, int json, double ms) {
 static int build_clang(const char *src, const char *so) {
   char log[PATH_LEN];
   text(log, "%s/clang.log", tmp);
-  if (edge) return BUILD(log, 60, "clang", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Werror", "-pthread", "-o", (char *)so, (char *)src);
+  if (edge) return BUILD(log, 60, "clang", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Werror", "-pthread", MATH, "-o", (char *)so, (char *)src);
   return BUILD(log, 60, "clang", "-O2", "-ffp-contract=off", "-shared", "-fPIC", (char *)src, "-o", (char *)so);
 }
 
