@@ -95,7 +95,7 @@ static void names(void) {
 }
 
 static void at_member(const member *m) { /* the globals that describe one capsule */
-  text(dir + 0, "%s/%s", root, m->at), snprintf(name, sizeof name, "%s", m->name), use_count = 0, read_uses(dir), read_uses_of(dir, "judge.c");
+  text(dir + 0, "%s/%s", root, m->at), snprintf(name, sizeof name, "%s", m->name), use_count = 0, read_uses(dir);
 }
 
 static int names_word(const char *s, const char *w) {
@@ -294,7 +294,7 @@ static int lanes(int *incomplete) {
   self_[size > 0 ? size : 0] = 0;
   for (int i = 0; i < member_count; i++) {
     char command[PATH_LEN * 4];
-    at_member(&members[i]);
+    at_member(&members[i]), read_uses_of(dir, "judge.c");
     int n = snprintf(command, sizeof command, "set -e; { cat '%s'; clang --version; gcc --version; cat '%s'/usr/bin/tcc; find '%s'", self_, tools, dir);
     for (int k = 0; k < use_count; k++) n += snprintf(command + n, sizeof command - (size_t)n, " '%s'", uses[k]);
     snprintf(command + n, sizeof command - (size_t)n, " -type f | LC_ALL=C sort | xargs -d '\\n' cat; } | sha256sum");

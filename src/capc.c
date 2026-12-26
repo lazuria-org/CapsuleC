@@ -165,7 +165,7 @@ static void read_uses(const char *at) {
 /* -- Judging, in a child that may only compute ------------------------------------------------ */
 
 static const cap_judge *load_judge(void) {
-  void *h = dlopen(judge_so, RTLD_NOW | RTLD_LOCAL);
+  void *h = dlopen(judge_so, RTLD_LAZY | RTLD_LOCAL); /* what a judge uses may itself use what is judged, which is not here */
   const cap_judge *(*get)(void) = NULL;
   if (h) *(void **)&get = dlsym(h, "capsule_judge");
   return get ? get() : NULL;
@@ -353,6 +353,22 @@ typedef struct { const char *id, *flags, *extra, *clean, *file; } sanitizer;
 static const sanitizer ADDRESS = {"safety/undefined-behavior", "-fsanitize=address,undefined,float-cast-overflow", "-fstrict-flex-arrays=3", "every scenario clean under ASan and UBSan", "san"};
 static const sanitizer MEMORY = {"safety/uninitialized", "-fsanitize=memory", "-fsanitize-memory-track-origins", "every scenario and answer clean under MSan", "msan"};
 
+/* A sanitizer makes code many times slower, so the situations are shared out. Gives how the first share that failed ended,
+ * and leaves what it said in `log`. */
+enum { SHARES = 6 };
+static int in_shares(char *exe, char *log) {
+  int *ended = shared(SHARES * sizeof *ended), first = 0;
+  char said[SHARES][PATH_LEN], share[SHARES][8];
+  for (int i = 0; i < SHARES; i++) {
+    snprintf(share[i], sizeof share[i], "%d", i), text(said[i], "%s.%d", log, i), ended[i] = 9;
+    if (!fork()) ended[i] = RUN(said[i], 60, exe, share[i]), _exit(0);
+  }
+  while (wait(NULL) > 0) {}
+  while (first < SHARES - 1 && !ended[first]) first++;
+  rename(said[first], log);
+  return ended[first];
+}
+
 static void sanitize(const char *src, const sanitizer *k, result *r) {
   char exe[PATH_LEN], log[PATH_LEN], main_c[PATH_LEN], judge_c[PATH_LEN], e[300];
   /* Folding a branch on indeterminate data before MSan runs can erase the observation. */
@@ -374,17 +390,19 @@ static void sanitize(const char *src, const sanitizer *k, result *r) {
              "#if __has_feature(memory_sanitizer)\n#include <sanitizer/msan_interface.h>\n#else\n#define __msan_check_mem_is_initialized(p, n) ((void)(p), (void)(n))\n#endif\n"
              "static void answer(const cap_judge *j, const char *s, size_t n) { /* fresh memory each time: what is not written is known */\n"
              "char *out = malloc(1 << 20); size_t said = j->answer(cap_symbol(j->symbol), s, n, out, 1 << 20); __msan_check_mem_is_initialized(out, said); free(out); }\n"
-             "static void hear(const cap_judge *j, const char *path) { /* each situation in a piece of its own size */\n"
+             "static void hear(const cap_judge *j, const char *path, int share) { /* each situation in a piece of its own size */\n"
              "FILE *k = fopen(path, \"rb\"); unsigned n;\n"
-             "for (int part = 0; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) exit(9); if (part %% 2) answer(j, s, n); free(s); } }\n"
-             "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
-             "for (size_t i = 0; i < j->count; i++) if (j->checks[i].check(cap_symbol(j->symbol), w, sizeof w) == CAP_FAIL) return puts(w), 8;\n"
-             "if (j->answer) { for (const char *const *s = j->start; s && *s; s++) answer(j, *s, strlen(*s)); hear(j, \"%s/cases.bin\"), hear(j, \"%s/echo.bin\"); }\nreturn 0; }\n",
-          harness, dir, dir);
+             "for (int part = 0; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) exit(9); if (part %% 2 && part / 2 %% %d == share) answer(j, s, n); free(s); } }\n"
+             "int main(int argc, char **argv) { static char w[400]; const cap_judge *j = capsule_judge(); const int share = argc > 1 ? atoi(argv[1]) : 0;\n"
+             "for (size_t i = 0; !share && i < j->count; i++) if (j->checks[i].check(cap_symbol(j->symbol), w, sizeof w) == CAP_FAIL) return puts(w), 8;\n"
+             "if (j->answer) { for (const char *const *s = j->start; !share && s && *s; s++) answer(j, *s, strlen(*s)); hear(j, \"%s/cases.bin\", share), hear(j, \"%s/echo.bin\", share); }\nreturn 0; }\n",
+          harness, SHARES, dir, dir);
   fclose(f);
-  int bad = BUILD(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, (char *)src, "-lm", "-o", exe);
+  char own[PATH_LEN]; /* only what is judged is built at its level: the capsules under it are judged by themselves, and would take most of the time */
+  int bad = RUN(log, 60, "clang", (char *)level, "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", include_own, include_harness, "-c", (char *)src, "-o", text(own, "%s.o", exe));
+  if (!bad) bad = BUILD(log, 60, "clang", "-O1", "-g", (char *)k->flags, (char *)k->extra, "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, own, "-lm", "-o", exe);
   if (bad) { line_with(log, "error", e, sizeof e), set(r, k->id, "Compared", CAP_UNRESOLVED, "does not build with sanitizers: %s", e); return; } /* says nothing of what it does */
-  bad = RUN(log, 60, exe);
+  bad = in_shares(exe, log);
   line_with(log, bad && bad != 8 ? "Sanitizer" : "", e, sizeof e);
   if (bad && bad != 8 && !*e) line_with(log, "rror", e, sizeof e);
   if (bad == -SIGSYS) set(r, k->id, "Compared", CAP_UNRESOLVED, "stopped by the sandbox");
@@ -918,12 +936,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "capc: the judge does not build: %s\n", e), clean();
     return 2;
   }
-  report *r = shared(sizeof *r);
+  /* Only the parent assembles the shape verdict. Workers share their own outcomes. */
+  static report inspected;
+  report *r = !strcmp(argv[1], "shape") ? &inspected : shared(sizeof *r);
   double start = now_ms();
   if (!strcmp(argv[1], "shape")) {
-    int verbose = 1;
-    for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--quiet")) verbose = 0; else if (!strcmp(argv[i], "--src") && i + 1 < argc) text(src, "%s", argv[++i]);
-    code = shape(src, r, verbose), print(r, 0, now_ms() - start);
+    int verbose = 1, files = argc; /* --with FILE...: which of these situations show the decisions that nothing shows */
+    for (int i = 3; i < files; i++) if (!strcmp(argv[i], "--with")) files = i + 1; else if (!strcmp(argv[i], "--quiet")) verbose = 0; else if (!strcmp(argv[i], "--src") && i + 1 < argc) text(src, "%s", argv[++i]);
+    code = shape(src, r, verbose, argv + files, argc - files), print(r, 0, now_ms() - start);
   } else if (!strcmp(argv[1], "fast")) code = fast(src, "fast", r), print(r, json, now_ms() - start);
   else if (!strcmp(argv[1], "check")) {
     const int untimed = argc > 3 && !strcmp(argv[3], "--untimed");

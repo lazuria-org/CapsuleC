@@ -213,12 +213,12 @@ static double time_so(const char *so, double *low, double *high, int rounds) {
     *m = 0;
     pid_t p = fork();
     if (p == 0) {
-      double best = 0;
+      double best = 0, start;
       alarm(10), sandbox();
       cap_fn f = load_subject(so, warm->symbol);
       if (!f) _exit(1);
-      warm->work(f);
-      for (int i = 0; i < 9; i++) { double s = now_ms(); warm->work(f); s = now_ms() - s; if (!i || s < best) best = s; }
+      warm->work(f), start = now_ms();
+      for (int i = 0; i < 3 || (i < 9 && now_ms() - start < 20); i++) { /* what takes long varies less */ double s = now_ms(); warm->work(f); s = now_ms() - s; if (!i || s < best) best = s; }
       *m = best / warm->units * 1e6;
       _exit(0);
     }
@@ -229,7 +229,56 @@ static double time_so(const char *so, double *low, double *high, int rounds) {
   return all[rounds / 2];
 }
 
-static int shape(const char *src, report *out, int verbose) {
+/* -- Finding what shows a decision --------------------------------------------------------------- */
+
+enum { AT_A_TIME = 16 };
+typedef struct { uint64_t said[KEPT]; } heard;
+
+/* What a build says to each file. One that is too long, or takes too long, says nothing. */
+static void hear_files(const char *so, char **files, int n, const heard *usual, heard *to) {
+  batch *b = shared(sizeof *b);
+  for (int from = 0; from < n; from += b->n) {
+    for (b->n = 0; b->n < AT_A_TIME && from + b->n < n; b->n++) {
+      FILE *f = fopen(files[from + b->n], "rb");
+      b->e[b->n].n = f ? (uint32_t)fread(b->e[b->n].s, 1, ECHO_ROOM, f) : 0;
+      b->said[0][b->n] = usual ? usual->said[from + b->n] : REFUSED;
+      if (f) fclose(f);
+    }
+    hear(warm, warm->symbol, so, b, b->said[2], 0);
+    memcpy(to->said + from, b->said[2], sizeof(uint64_t) * (size_t)b->n);
+  }
+  munmap(b, sizeof *b);
+}
+
+/* Names the fewest files that show the decisions no answer depends on yet: situations worth asking the oracle about. */
+static void find_shown(const outcome *o, char **files, int n) {
+  static int shown_by[MAX_DECISIONS];
+  char path[PATH_LEN], so[PATH_LEN]; /* built by Clang: there is far more to hear than to build */
+  heard *said = shared((size_t)(dec_count + 1) * sizeof *said), *usual = &said[dec_count];
+  if (n > KEPT) n = KEPT;
+  if (put_variant(text(path, "%s/h.c", tmp), NULL) || build_clang(path, text(so, "%s/h.so", tmp))) return;
+  hear_files(so, files, n, NULL, usual);
+  for (int w = 0; w < JOBS; w++)
+    if (fork() == 0) {
+      text(path, "%s/h%d.c", tmp, w), text(so, "%s/h%d.so", tmp, w);
+      for (int i = 0, turn = 0; i < dec_count; i++)
+        if (o[i].built && o[i].verdict == CAP_PASS && turn++ % JOBS == w && !put_variant(path, &dec[i]) && !build_clang(path, so)) hear_files(so, files, n, usual, &said[i]);
+      _exit(0);
+    }
+  while (wait(NULL) > 0) {}
+  for (int best = 0, most = 1; most; ) {
+    most = 0;
+    for (int k = 0; k < n; k++) {
+      int gain = 0;
+      for (int i = 0; i < dec_count; i++) gain += !shown_by[i] && usual->said[k] >= ABNORMAL && said[i].said[k] && said[i].said[k] != usual->said[k];
+      if (gain > most) most = gain, best = k;
+    }
+    if (most) printf("  > shows %d more: %s\n", most, files[best]);
+    for (int i = 0; most && i < dec_count; i++) shown_by[i] |= said[i].said[best] && said[i].said[best] != usual->said[best];
+  }
+}
+
+static int shape(const char *src, report *out, int verbose, char **files, int n) {
   char memory[200], path[PATH_LEN], so[PATH_LEN];
   FILE *f = fopen(src, "r");
   size_t len = f ? fread(code, 1, sizeof code - 1, f) : 0;
@@ -262,6 +311,7 @@ static int shape(const char *src, report *out, int verbose) {
       _exit(0);
     }
   while (wait(NULL) > 0) {}
+  if (n && !edge && warm->answer) return find_shown(o, files, n), set(r, "shape/decisions-pay", "Compared", CAP_UNRESOLVED, "only looked for what shows them"), 1;
   int behavior = 0, speed = 0, kept = 0, unpaid = 0, unknown = 0, used[MAX_NAMES] = {0}, reasons = 0;
   char first[300] = "";
   for (int i = 0; i < dec_count; i++) {
