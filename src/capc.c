@@ -492,7 +492,7 @@ static int said_by_cbmc(const char *log, char *e, size_t size) {
 static void check_proof(const char *src, result *r) {
   char bin[PATH_LEN], prove[PATH_LEN], log[PATH_LEN], e[300];
   text(bin, "%s/usr/bin/cbmc", tools), text(prove, "%s/prove.c", dir), text(log, "%s/proof.log", tmp);
-  if (access(bin, X_OK) || access(prove, R_OK)) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no CBMC or no prove.c"); return; }
+  if (access(prove, R_OK) || access(bin, X_OK)) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, access(prove, R_OK) ? "no prove.c" : "no CBMC"); return; }
   text(e, "%s/usr/lib/x86_64-linux-gnu:%s/usr/lib", tools, tools);
   /* The book of proofs: one line per proof, by the content of everything it read, for every worktree. */
   char *real = realpath(dir, NULL), inc[PATH_LEN], book[PATH_LEN], one[PATH_LEN], key[80] = "", kept[300] = "";
@@ -620,6 +620,17 @@ static int build_clang(const char *src, const char *so) {
 }
 
 /* Last and alone: other work would disturb it. */
+/* Seconds that all CPUs together have worked since the machine started. */
+static double worked(void) {
+  double part[8] = {0};
+  FILE *f = fopen("/proc/stat", "r");
+  if (!f) return 0;
+  if (fscanf(f, "cpu %lf %lf %lf %lf %lf %lf %lf %lf", part, part + 1, part + 2, part + 3, part + 4, part + 5, part + 6, part + 7) != 8) part[0] = 0;
+  fclose(f);
+  return (part[0] + part[1] + part[2] + part[5] + part[6] + part[7]) / (double)sysconf(_SC_CLK_TCK);
+}
+
+/* Slower than the record while others were at work says nothing about the code. As fast as the record always counts. */
 static void check_time(const char *so, report *all) {
   double t[2] = {0, 0};
   char model[200];
@@ -627,10 +638,13 @@ static void check_time(const char *so, report *all) {
   cpu(model, sizeof model);
   const cap_judge *j = edge ? NULL : load_judge();
   if (!j || !j->work) { set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "the judge gives nothing to time"); return; }
+  double since = now_ms(), others = worked();
   measure(so, t);
+  since = (now_ms() - since) / 1e3, others = (worked() - others) / since - 1; /* one CPU was ours */
   const double best = record_of(model);
   if (t[0] <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "could not complete three timing runs");
   else if (best <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns; no record for this CPU", t[0]);
+  else if (t[0] > best * 1.10 && others >= 1) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns, record %.0f ns, but %.0f other CPUs were at work: measure again on a quiet machine", t[0], best, others);
   else set(r, "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
 }
 

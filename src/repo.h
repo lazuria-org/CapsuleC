@@ -247,20 +247,41 @@ static void rules_apart(const char *message) {
 
 /* Runs one command on one capsule, or takes its answer from the book, where it is kept by the content of everything it
  * read: the runner, the compilers, the capsule and what it is built on. A failure is never kept. */
+/* What is missing in a folder stays missing until the folder changes. Anything else without an answer is tried again. */
+static int lasting(const char *command, const char *said) {
+  static const char *const MISSING[] = {"no prove.c", "Windows, macOS and ARM never ran it", "only Linux has a version so far", "no record in budget.tsv"};
+  if (!strcmp(command, "mutate")) return strstr(said, "mutation: ") != NULL;
+  for (const char *l = said; l && *l; l = strchr(l, '\n'), l += l != NULL) {
+    if (strncmp(l, "  ? ", 4)) continue;
+    const char *const end = strchr(l, '\n');
+    int known = 0;
+    for (size_t i = 0; i < sizeof MISSING / sizeof *MISSING; i++) {
+      const char *const at = strstr(l, MISSING[i]);
+      known |= at && (!end || at < end);
+    }
+    if (!known) return 0;
+  }
+  return !strcmp(command, "check");
+}
+
 static int lane(const member *m, const char *command, const char *key, FILE *to) {
   static char said[1 << 16];
   char book[PATH_LEN], part[PATH_LEN], log[PATH_LEN], where[PATH_LEN];
   text(book, "%s/.cache/capsule-c/answers", getenv("HOME")), mkdir(book, 0700), text(book, "%s/.cache/capsule-c/answers/%s-%s", getenv("HOME"), key, command);
+  char open_book[PATH_LEN + 8];
+  text(open_book, "%s-open", book);
   int code = 0;
-  if (!slurp(book, said, sizeof said)) {
+  if (slurp(open_book, said, sizeof said)) code = 2;
+  else if (!slurp(book, said, sizeof said)) {
     text(log, "%s/%s", tmp, command), text(where, "%s/%s", root, m->at);
     code = RUN(log, 600, "/proc/self/exe", (char *)command, where, "--untimed");
     slurp(log, said, sizeof said);
-    if (!code && *said) {
+    const int open = code == 2 && lasting(command, said);
+    if ((!code || open) && *said) {
       FILE *f = fopen(text(part, "%s.%d", book, (int)getpid()), "w");
       if (f) {
         int written = fputs(said, f) >= 0;
-        if (fclose(f) || !written || rename(part, book)) unlink(part);
+        if (fclose(f) || !written || rename(part, open ? open_book : book)) unlink(part);
       }
     }
   }

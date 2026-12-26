@@ -49,6 +49,7 @@ ok "no code in skills or unowned launchers" 'says loose repo/known-files loose.c
 (cd clean; "$C/capc" repo . --release > ../release.out; echo "code $?" >> ../release.out)
 ok "a local pass with missing evidence cannot certify a release" 'grep -q "^code 2" release.out && grep -q "release needs evidence" release.out'
 ok "again, from the receipts, in less than two seconds" '[ "$(cd clean; "$C/capc" repo . | sed -n "s/.*in \([0-9]*\)\..*/\1/p")" -lt 2 ]'
+ok "what is still missing in a capsule is a receipt too" 'grep -q "not judged" clean.out && ls "$HOME"/.cache/capsule-c/answers/*-check-open > /dev/null'
 ok "loose code" 'says loose repo/known-files notes.c'; ok "a scenario written as a program" 'says scenario repo/known-files m423.c'
 ok "a capsule without a judge" 'says unjudged repo/judged words'; ok "a function nobody uses" 'says unused repo/used nobody'
 ok "a copy with other names" 'says copy repo/no-copies lines'; ok "a number for a name" 'says number repo/names m423'; ok "a filler for a name" 'says filler repo/names part'
