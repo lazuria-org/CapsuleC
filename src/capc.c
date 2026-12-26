@@ -511,7 +511,7 @@ static void print(const report *a, int json, double ms) {
   for (int i = 0; i < a->count; i++) {
     const result *r = &a->r[i];
     if (!json) { printf("  %s %-28s %-10s %s\n", r->verdict == CAP_PASS ? "+" : r->verdict == CAP_FAIL ? "x" : "?", r->id, r->seal, r->why); continue; }
-    printf("%s{\"id\":\"%s\",\"seal\":\"%s\",\"verdict\":\"%s\",\"evidence\":\"", i ? "," : "", r->id, r->seal, WORD[r->verdict]);
+    printf("%s{\"ms\":%.3f,\"id\":\"%s\",\"seal\":\"%s\",\"verdict\":\"%s\",\"evidence\":\"", i ? "," : "", r->ms, r->id, r->seal, WORD[r->verdict]);
     for (const char *c = r->why; *c; c++) if (*c == '"' || *c == '\\') printf("\\%c", *c); else if ((unsigned char)*c >= 32) putchar(*c);
     printf("\"}");
   }
