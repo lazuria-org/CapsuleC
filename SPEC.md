@@ -54,7 +54,7 @@ terrain/
 
 Only `capsule.h`, `terrain.c` and a judge are required. Only the challenger and what it needs ship in the product.
 What a capsule is built on is read from its `#include "PATH/capsule.h"` lines. A capsule inside the folder of another
-is a private part of it.
+is a private part of it. A judge may name capsules in the same way: they are linked to judge it, and never to ship it.
 
 `judge.c` includes `<capsule_c/judge.h>` and fills one `cap_judge`: the function, a reference if there is one, the
 checks, the work to time and, for the Echo Chamber, `answer`. `cap_symbol(name)` reaches the other functions of the contract.

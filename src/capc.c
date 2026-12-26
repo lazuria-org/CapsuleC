@@ -139,23 +139,27 @@ static void with_uses(char **argv, int n) {
   while (argv_[n_]) n_++; \
   with_uses(argv_, n_), run(log, seconds, argv_); })
 
-/* The capsules named by #include "PATH/capsule.h" in the capsule at `at`, and in theirs. */
-static void read_uses(const char *at) {
-  static const char *const FROM[] = {"capsule.h", ""};
-  for (int k = 0; k < 2; k++) {
-    char path[PATH_LEN], l[400], to[300];
-    FILE *f = fopen(k ? text(path, "%s/%s.c", at, strrchr(at, '/') + 1) : text(path, "%s/%s", at, FROM[k]), "r");
-    while (f && fgets(l, sizeof l, f)) {
-      if (sscanf(l, "#include \"%299[^\"]", to) != 1 || !strstr(to, "/capsule.h")) continue;
-      *strrchr(to, '/') = 0;
-      char *real = realpath(text(path, "%s/%s", at, to), NULL);
-      int known = !real || !strcmp(real, dir);
-      for (int i = 0; i < use_count && !known; i++) known = !strcmp(uses[i], real);
-      if (!known && use_count < MAX_USES) text(uses[use_count++], "%s", real), read_uses(real);
-      free(real);
-    }
-    if (f) fclose(f);
+static void read_uses(const char *at);
+
+/* The capsules that a file names by #include "PATH/capsule.h", and theirs. */
+static void read_uses_of(const char *at, const char *file) {
+  char path[PATH_LEN], l[400], to[300];
+  FILE *f = fopen(text(path, "%s/%s", at, file), "r");
+  while (f && fgets(l, sizeof l, f)) {
+    if (sscanf(l, "#include \"%299[^\"]", to) != 1 || !strstr(to, "/capsule.h")) continue;
+    *strrchr(to, '/') = 0;
+    char *real = realpath(text(path, "%s/%s", at, to), NULL);
+    int known = !real || !strcmp(real, dir);
+    for (int i = 0; i < use_count && !known; i++) known = !strcmp(uses[i], real);
+    if (!known && use_count < MAX_USES) text(uses[use_count++], "%s", real), read_uses(real);
+    free(real);
   }
+  if (f) fclose(f);
+}
+
+static void read_uses(const char *at) {
+  char own[PATH_LEN];
+  read_uses_of(at, "capsule.h"), read_uses_of(at, text(own, "%s.c", strrchr(at, '/') + 1));
 }
 
 /* -- Judging, in a child that may only compute ------------------------------------------------ */
@@ -846,7 +850,7 @@ static void watch_graph(int json) {
     }
     if (changed) {
       count = use_count = 0;
-      read_uses(dir);
+      read_uses(dir), read_uses_of(dir, "judge.c");
       for (int k = -1; k < use_count; k++) {
         const char *at = k < 0 ? dir : uses[k];
         text(paths[count++], "%s/%s.c", at, strrchr(at, '/') + 1);
@@ -894,6 +898,7 @@ int main(int argc, char **argv) {
     clean(); return code; }
   text(src, "%s/%s.c", dir, name), text(judge_c, "%s/judge.c", dir), text(judge_so, "%s/judge.so", tmp), text(log, "%s/judge.log", tmp);
   read_uses(dir);
+  if (strcmp(argv[1], "build")) read_uses_of(dir, "judge.c"); /* what only a judge uses never ships */
   if (use_count && !strcmp(argv[1], "watch")) { watch_graph(json); clean(); return 2; }
   to_memory();
   text(judge_c, "%s/at%s/judge.c", tmp, dir);

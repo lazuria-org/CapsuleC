@@ -95,7 +95,7 @@ static void names(void) {
 }
 
 static void at_member(const member *m) { /* the globals that describe one capsule */
-  text(dir + 0, "%s/%s", root, m->at), snprintf(name, sizeof name, "%s", m->name), use_count = 0, read_uses(dir);
+  text(dir + 0, "%s/%s", root, m->at), snprintf(name, sizeof name, "%s", m->name), use_count = 0, read_uses(dir), read_uses_of(dir, "judge.c");
 }
 
 static int names_word(const char *s, const char *w) {

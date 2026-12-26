@@ -19,3 +19,22 @@ for i in {1..50}; do kill -0 "$(cat "$SEEN")" 2>/dev/null || break; sleep .02; d
 if kill -0 "$(cat "$SEEN")" 2>/dev/null; then echo 'x a process outlived its judge'; exit 1; fi; echo '+ nothing it started is left'
 sed -i 's/"awake"/"asleep"/' "$W/sleeper/sleeper.c"; code=0; ./capc fast "$W/sleeper" > "$W/log" || code=$?
 [ $code = 1 ] && grep -q 'x says/awake' "$W/log" && echo '+ a wrong program fails'
+mkdir "$W/doubles" "$W/halves"
+echo 'int halves(int n);' > "$W/halves/capsule.h"; printf '#include "capsule.h"\nint halves(int n) { return n / 2; }\n' > "$W/halves/halves.c"
+echo 'int doubles(int n);' > "$W/doubles/capsule.h"; printf '#include "capsule.h"\nint doubles(int n) { return n * 2; }\n' > "$W/doubles/doubles.c"
+cat > "$W/doubles/judge.c" <<'END2'
+#include "capsule.h"
+#include "../halves/capsule.h"
+#include <capsule_c/judge.h>
+static cap_verdict back(cap_fn f, char *why, size_t size) {
+  (void)why, (void)size;
+  return ((int (*)(int))cap_symbol("halves"))(((int (*)(int))f)(21)) == 21 ? CAP_PASS : CAP_FAIL;
+}
+static const cap_check CHECKS[] = {{"answers/back", "Compared", back}};
+static const cap_judge JUDGE = {.symbol = "doubles", .checks = CHECKS, .count = 1};
+const cap_judge *capsule_judge(void) { return &JUDGE; }
+END2
+./capc fast "$W/doubles" > "$W/log" && grep -q '+ answers/back' "$W/log" && echo '+ a judge uses a capsule that what it judges does not'
+mkdir "$W/shows"; echo '/* shows: twice 21 */' > "$W/shows/capsule.h"
+printf '#include "../doubles/capsule.h"\n#include <stdio.h>\nint main(void) { return printf("%%d", doubles(21)) != 2; }\n' > "$W/shows/shows.c"
+./capc build "$W/shows" "$W/built" && [ "$("$W/built")" = 42 ] && ! nm "$W/built" | grep -q halves && echo '+ what only a judge uses never ships'
