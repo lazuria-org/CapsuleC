@@ -2,7 +2,7 @@
  * and this file shares no code with a challenger. */
 #define _GNU_SOURCE
 #include "capsule.h"
-#include "../../include/capsule.h"
+#include <capsule_c/judge.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

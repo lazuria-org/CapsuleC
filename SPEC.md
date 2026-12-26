@@ -199,6 +199,10 @@ and applies to every capsule.
 
 ## 8. Performance records
 
+The timing check and the record command each run three fresh processes. Each reports the median of
+41 rounds. Use the middle result by candidate time and its paired reference. An incomplete run leaves
+the measurement inconclusive. This cost stays outside the fast edit loop.
+
 - A record becomes the new limit. The allowed margin counts from the record, not from the last version, so small losses cannot add up.
 - More instructions are accepted when measured time improves clearly. Fewer instructions is not the goal.
 - Reference and challenger are built with the same flags and timed side by side.
@@ -227,15 +231,34 @@ The Lab adds implementations (columns). The Echo Chamber adds situations (rows).
 
 1. Plant defects in the challenger and keep those the judge does not notice.
 2. Vary **moments** (known situations) at random into **echoes**. The challenger hears each one twice, in opposite orders, so code that depends on leftover memory or on earlier calls is caught.
-3. When an echo tells the challenger from a defect, cut it to its shortest form and keep it. Of all of these, keep the fewest that tell every defect apart. An echo that teaches nothing is dropped.
-4. Ask the oracle about the kept echoes, about every older one, and about up to 300 where nobody disagreed. The sample finds errors that no planted defect points at.
-5. Store the answers in `echo.bin` with the identity of who gave them. From then on `echo/answers` asks them on every lane.
+3. Shrink a distinguishing input by deleting pieces. Greedily select the inputs that distinguish the most remaining variants. Both steps are heuristics.
+4. Ask the oracle about every stored row, new examples, and up to 300 distinct samples from throughout the run. Each worker splits its slots between a uniform reservoir and buckets of similar text layouts. Samples exclude unstable answers and observed disagreements with the variants tested in that batch.
+5. Keep new examples and their answers in `echo.bin`. Replays read `cases.bin` and `echo.bin`. Parallel writers check both revisions under a short lock and publish by rename. A stale writer must retry.
 
 **The Chamber never decides what is right.** A crash needs no oracle. Everything else does, and without one the new
 echoes are inconclusive. If the challenger and the oracle differ, the challenger fails until it is fixed.
 
-What it does not do yet: explore several capsules together, look for unreached code, send only new questions, or tell
-a harmless defect from one it did not reach.
+### Evidence and review
+
+`oracle/ask.sh INPUT OUTPUT` receives length-prefixed inputs and returns an identity followed by one nonempty
+answer per input, in order. Every length is an unsigned little-endian 32-bit integer. Exit 3 means unavailable.
+Each stored file starts with the identity, then alternating inputs and answers. An empty input is valid.
+An empty answer in `echo.bin` is pending. The fast path compares pinned answers offline.
+
+`capc echo DIR --audit` rechecks all answers against the live oracle. A new identity leaves the audit
+inconclusive. A changed answer from the same identity fails it. Neither operation overwrites evidence.
+For a deliberate migration, `--propose NEW_DIR` writes separate files only if all answers still agree.
+Review the files together before promoting them. The command never activates a proposal.
+
+### Measuring what the Chamber learned
+
+Reserve known faulty C implementations outside the search. After discovery, run `capc holdout DIR variants/*.c`.
+The same judge runs with the baseline alone and then with the learned rows. A survivor returns 1.
+An invalid build, missing evidence or inconclusive run returns 2. Record the score before exposing any survivor.
+Then `capc echo DIR --against variant.c` can target a missed behavior. Count that result as a regression test.
+A new independent evaluation needs fresh variants.
+
+The Chamber still works on one capsule at a time. It cannot establish that surviving variants are equivalent.
 
 ## 11. Known limits
 

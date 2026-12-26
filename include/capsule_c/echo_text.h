@@ -31,7 +31,7 @@ static inline size_t echo_text(uint64_t *random, char *s, size_t n, size_t room)
   static const char SPECIAL[] = " \t\n\r=-:.019a";
   char piece[512];
   size_t from, to, a, b, size = 0;
-  if (!n) return 0;
+  if (!n) return s[0] = SPECIAL[echo_random(random) % (sizeof SPECIAL - 1)], 1;
   echo_piece(random, s, n, &from, &to);
   const int change = (int)(echo_random(random) % 5);
   if (change == 1 || change == 2) echo_piece(random, s, n, &a, &b), size = b - a < sizeof piece ? b - a : sizeof piece, memcpy(piece, s + a, size);

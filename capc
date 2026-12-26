@@ -2,7 +2,16 @@
 # Builds the runner once per version of its source, in memory, and runs it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-key=$(cat "$here/src/capc.c" "$here/include/capsule.h" "$here/src/sandbox.h" "$here/src/lab.h" "$here/src/shape.h" "$here/src/echo.h" "$here/include/echo_text.h" | sha256sum | cut -c1-16)
+# The runner locates its includes via __FILE__, so a different checkout needs its own runner.
+key=$({ printf '%s\n' "$here"; cat "$here"/src/* "$here"/include/capsule_c/*; } | sha256sum | cut -c1-16)
 bin=/dev/shm/capc-bin-$(id -u)-$key
-[ -x "$bin" ] || { clang -O2 -Wall -Wextra -Werror "$here/src/capc.c" -lm -o "$bin.$$" && mv "$bin.$$" "$bin"; }
+if [ ! -x "$bin" ]; then
+  (
+    flock -x 9
+    [ ! -x "$bin" ] || exit 0
+    trap 'rm -f "$bin.$$"' EXIT
+    clang -O2 -Wall -Wextra -Werror "$here/src/capc.c" -rdynamic -lm -o "$bin.$$"
+    mv "$bin.$$" "$bin"
+  ) 9>"$bin.lock"
+fi
 exec "$bin" "$@"

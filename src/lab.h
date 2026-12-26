@@ -34,12 +34,11 @@ static char *idea_so(char *out, int i, int tool) { return text(out, "%s/i%d.%d.s
 /* -- Workers ------------------------------------------------------------------------------------ */
 
 static int lab_build(int i, int tool) {
-  char src[PATH_LEN], so[PATH_LEN], part[PATH_LEN], log[PATH_LEN], tcc[PATH_LEN], lib[PATH_LEN];
+  char src[PATH_LEN], so[PATH_LEN], part[PATH_LEN], log[PATH_LEN];
   idea_src(src, i), idea_so(so, i, tool);
   text(part, "%s/p%d.so", tmp, (int)getpid()), text(log, "%s/p%d.log", tmp, (int)getpid());
-  text(tcc, "%s/usr/bin/tcc", tools), text(lib, "-B%s/usr/lib/x86_64-linux-gnu/tcc", tools);
-  int bad = tool == TCC ? RUN(log, 10, tcc, lib, "-shared", "-o", part, src)
-                        : RUN(log, 30, tool >= GCC2 ? "gcc" : "clang", tool == CLANG2 || tool == GCC2 ? "-O2" : "-O3",
+  int bad = tool == TCC ? build_tcc(src, part, log)
+                        : BUILD(log, 30, tool >= GCC2 ? "gcc" : "clang", tool == CLANG2 || tool == GCC2 ? "-O2" : "-O3",
                               "-ffp-contract=off", "-shared", "-fPIC", src, "-o", part);
   if (!bad) bad = rename(part, so); /* whole or not at all: this worker may die at any point */
   return bad;
@@ -56,7 +55,7 @@ static void lab_work(job *j, report *r) {
     j->verdict = CAP_FAIL, snprintf(j->why, sizeof j->why, "build: %s", at ? at : "the compiler stopped");
     return;
   }
-  judge(idea_so(so, j->idea, j->used), r, 2), starve(so, r);
+  judge(idea_so(so, j->idea, j->used), r, 2), starve(so, r), echoes(so, r);
   int verdict = r->count ? CAP_PASS : CAP_UNRESOLVED;
   snprintf(j->why, sizeof j->why, "%d criteria", r->count);
   for (int i = 0; i < r->count && verdict != CAP_FAIL; i++)
@@ -133,14 +132,6 @@ static void begin(void) {
 }
 
 /* -- Ideas -------------------------------------------------------------------------------------- */
-
-static size_t slurp(const char *path, char *out, size_t size) {
-  FILE *f = fopen(path, "r");
-  size_t n = f ? fread(out, 1, size - 1, f) : 0;
-  if (f) fclose(f);
-  out[n] = 0;
-  return n;
-}
 
 static void put_idea(int i, const char *defines, const char *from, const char *body) {
   char path[PATH_LEN];

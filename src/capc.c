@@ -1,16 +1,20 @@
 /* capc: decides whether a capsule's challenger holds what its judge asks.
  *   capc fast DIR       on every save: build with TinyCC, run the judge
  *   capc check DIR      everything, with Clang, sanitizers, targets, proof and timing [--json]
- *   capc watch DIR      `fast` each time the challenger is saved, without a restart
+ *   capc watch DIR      `fast` when the challenger or its evidence changes, without a restart
  *   capc calibrate DIR  each broken example must be rejected by the criterion it names
  *   capc mutate DIR     breaks the challenger one token at a time and lists what nobody noticed
  *   capc shape DIR      every decision must change an answer or save time [--src FILE] [--quiet]
+ *   capc holdout DIR VARIANT.c ...   measures the gain on defects kept out of the search
  *   capc echo DIR       looks for situations that tell the challenger from its defects, and asks the oracle [--seconds N] [--seed N]
- *   capc record DIR     stores the measured time as the record of this CPU
+ *   capc record DIR     keeps the time, the stack and the unnoticed defects that are better than the records
+ *   capc time DIR       only the timing of `check`, which must run alone
+ *   capc build DIR OUT  builds a program
+ *   capc repo ROOT      judges a whole repository made of capsules [--commit MESSAGE_FILE]
  *   capc lab DIR        judges and times every idea in DIR/lab at once [--prove] [--live] [--judge-only] [--chaos] [-j N] [--from IDEAS] */
 #define _GNU_SOURCE
-#include "../include/capsule.h"
-#include "../include/echo_text.h"
+#include "../include/capsule_c/echo_text.h"
+#include "../include/capsule_c/judge.h"
 #include "sandbox.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -30,12 +34,15 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_RESULTS = 24, JOBS = 8, PATH_LEN = 512 };
+enum { MAX_RESULTS = 64, JOBS = 8, PATH_LEN = 512, MAX_USES = 24, FLAGS = 24 };
 typedef struct { char id[40], seal[24], why[400]; int verdict; double ms; } result;
 typedef struct { int count, current; result r[MAX_RESULTS]; } report;
 
 static char dir[256], name[64], tmp[128], tools[256], judge_so[PATH_LEN];
-static char uses[8][PATH_LEN]; /* the sources of the capsules this one is built on, from uses.txt */
+static char include_harness[PATH_LEN], include_own[PATH_LEN]; /* -I flags */
+static char uses[MAX_USES][PATH_LEN]; /* folders of the capsules this one is built on, read from its #include lines */
+static char home[128]; /* the first `tmp`: work done in parallel has one of its own below it */
+static int use_count, edge; /* edge: a program that talks to the system, judged from outside by judge.sh */
 static const char *const WORD[] = {"unresolved", "pass", "fail"};
 
 static double now_ms(void) {
@@ -95,6 +102,58 @@ static void line_with(const char *log, const char *word, char *out, size_t size)
   if (f) fclose(f);
 }
 
+static size_t slurp(const char *path, char *out, size_t size) {
+  FILE *f = fopen(path, "r");
+  size_t n = f ? fread(out, 1, size - 1, f) : 0;
+  if (f) fclose(f);
+  out[n] = 0;
+  return n;
+}
+
+/* Copies the sources that every build reads to memory, under the same paths: a disk that is slow to look for files
+ * (Windows, seen from WSL) would be asked for every header of every build. */
+static void to_memory(void) {
+  char log[PATH_LEN], at[PATH_LEN], *argv[MAX_USES + 8] = {"sh", "-c", "at=$1; shift; for d; do mkdir -p \"$at$d\" && cp \"$d\"/*.[ch] \"$at$d\"; done", "sh"};
+  char *real = realpath(include_harness + 2, NULL), harness[PATH_LEN];
+  int n = 4;
+  snprintf(home, sizeof home, "%s", tmp);
+  argv[n++] = text(at, "%s/at", tmp), argv[n++] = dir, argv[n++] = text(harness, "%s/capsule_c", real ? real : ".");
+  for (int i = 0; i < use_count; i++) argv[n++] = uses[i];
+  run(text(log, "%s/copy.log", tmp), 20, argv);
+  text(include_harness, "-I%s/at%s", tmp, real ? real : "."), text(include_own, "-I%s/at%s", tmp, dir), free(real);
+}
+
+/* Adds what every build of this capsule needs after its own source. */
+static void with_uses(char **argv, int n) {
+  static char source[MAX_USES][PATH_LEN];
+  argv[n++] = include_own, argv[n++] = include_harness;
+  for (int i = 0; i < use_count; i++) argv[n++] = text(source[i], "%s/at%s/%s.c", home, uses[i], strrchr(uses[i], '/') + 1);
+}
+#define BUILD(log, seconds, ...) ({ \
+  char *argv_[FLAGS + MAX_USES] = {__VA_ARGS__}; \
+  int n_ = 0; \
+  while (argv_[n_]) n_++; \
+  with_uses(argv_, n_), run(log, seconds, argv_); })
+
+/* The capsules named by #include "PATH/capsule.h" in the capsule at `at`, and in theirs. */
+static void read_uses(const char *at) {
+  static const char *const FROM[] = {"capsule.h", ""};
+  for (int k = 0; k < 2; k++) {
+    char path[PATH_LEN], l[400], to[300];
+    FILE *f = fopen(k ? text(path, "%s/%s.c", at, strrchr(at, '/') + 1) : text(path, "%s/%s", at, FROM[k]), "r");
+    while (f && fgets(l, sizeof l, f)) {
+      if (sscanf(l, "#include \"%299[^\"]", to) != 1 || !strstr(to, "/capsule.h")) continue;
+      *strrchr(to, '/') = 0;
+      char *real = realpath(text(path, "%s/%s", at, to), NULL);
+      int known = !real || !strcmp(real, dir);
+      for (int i = 0; i < use_count && !known; i++) known = !strcmp(uses[i], real);
+      if (!known && use_count < MAX_USES) text(uses[use_count++], "%s", real), read_uses(real);
+      free(real);
+    }
+    if (f) fclose(f);
+  }
+}
+
 /* -- Judging, in a child that may only compute ------------------------------------------------ */
 
 static const cap_judge *load_judge(void) {
@@ -104,11 +163,15 @@ static const cap_judge *load_judge(void) {
   return get ? get() : NULL;
 }
 
-static cap_fn load_subject(const char *so, const char *symbol) {
-  void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+static void *subject_handle;
+__attribute__((visibility("default"))) cap_fn cap_symbol(const char *symbol) {
   cap_fn f = NULL;
-  if (h) *(void **)&f = dlsym(h, symbol);
+  if (subject_handle) *(void **)&f = dlsym(subject_handle, symbol);
   return f;
+}
+static cap_fn load_subject(const char *so, const char *symbol) {
+  subject_handle = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+  return cap_symbol(symbol);
 }
 
 /* A Lab worker keeps the judge loaded, and hides from the challenger the memory it shares with others. */
@@ -185,9 +248,23 @@ static int brief; /* one failure is enough: for planted defects */
 static int build_tcc(const char *src, const char *so, const char *log) {
   char tcc[PATH_LEN], lib[PATH_LEN];
   text(tcc, "%s/usr/bin/tcc", tools), text(lib, "-B%s/usr/lib/x86_64-linux-gnu/tcc", tools);
-  char *argv[8 + 8] = {tcc, lib, "-shared", "-o", (char *)so, (char *)src};
-  for (int i = 0; i < 8 && *uses[i]; i++) argv[6 + i] = uses[i];
-  return run(log, 10, argv);
+  if (edge) return BUILD(log, 30, "clang", "-O0", "-w", "-pthread", "-o", (char *)so, (char *)src);
+  return BUILD(log, 10, tcc, lib, "-shared", "-o", (char *)so, (char *)src);
+}
+
+/* A program is judged from outside: judge.sh PROGRAM FOLDER prints "+ criterion evidence" or "x criterion evidence". */
+static void judge_edge(const char *program, report *out) {
+  char script[PATH_LEN], log[PATH_LEN], room[PATH_LEN], l[400];
+  text(script, "%s/judge.sh", dir), text(log, "%s.said", program), text(room, "%s.d", program), mkdir(room, 0700);
+  const int code = RUN(log, 20, "bash", script, (char *)program, room);
+  FILE *f = fopen(log, "r");
+  while (f && fgets(l, sizeof l, f) && out->count < MAX_RESULTS - 8) {
+    char mark, id[40], why[300] = "";
+    if (sscanf(l, "%c %39s %299[^\n]", &mark, id, why) >= 2 && strchr("+x?", mark)) set(&out->r[out->count++], id, "Compared", mark == '+' ? CAP_PASS : mark == 'x' ? CAP_FAIL : CAP_UNRESOLVED, "%s", why);
+  }
+  if (f) fclose(f);
+  if (code || !out->count) set(&out->r[out->count++], "judge/finishes", "Compared", CAP_FAIL, "judge.sh ended with code %d", code);
+  RUN(log, 10, "rm", "-rf", room), unlink(log);
 }
 
 static int fast(const char *src, const char *id, report *out) {
@@ -201,38 +278,48 @@ static int fast(const char *src, const char *id, report *out) {
     set(&out->r[out->count++], "build", "Inspected", CAP_FAIL, "%s", e);
   } else {
     double built = now_ms() - t;
-    judge(so, out, 5);
+    edge ? judge_edge(so, out) : judge(so, out, brief ? 2 : 5);
     int bad = 0;
     for (int i = 0; i < out->count; i++) bad += out->r[i].verdict != CAP_PASS;
-    if (!brief || !bad) echoes(so, out);
-    if (!brief || (!bad && out->r[out->count - 1].verdict == CAP_PASS)) starve(so, out);
+    if (!edge && (!brief || !bad)) echoes(so, out);
+    if (!edge && (!brief || (!bad && (!out->count || out->r[out->count - 1].verdict == CAP_PASS)))) starve(so, out);
     result *r = &out->r[out->count++];
-    set(r, "build", "Inspected", CAP_PASS, "TinyCC");
+    set(r, "build", "Inspected", CAP_PASS, edge ? "Clang, a whole program" : "TinyCC");
     r->ms = built;
   }
   unlink(so), unlink(log);
-  for (int i = 0; i < out->count; i++) if (out->r[i].verdict != CAP_PASS) return 1;
+  for (int i = 0; i < out->count; i++) if (out->r[i].verdict == CAP_FAIL) return 1;
+  for (int i = 0; i < out->count; i++) if (out->r[i].verdict == CAP_UNRESOLVED) return 2;
   return 0;
 }
 
 /* -- The full lane ---------------------------------------------------------------------------- */
 
-/* Is this function in the contract of a capsule declared in uses.txt? */
+/* Is this function in the contract of a capsule it is built on? */
 static int is_port(const char *symbol) {
   char h[PATH_LEN], l[300], call[210];
   snprintf(call, sizeof call, "%s(", symbol);
-  for (int i = 0; i < 8 && *uses[i]; i++) {
-    text(h, "%.*s/capsule.h", (int)(strrchr(uses[i], '/') - uses[i]), uses[i]);
+  for (int i = 0; i < use_count; i++) {
+    text(h, "%s/capsule.h", uses[i]);
     line_with(h, call, l, sizeof l);
     if (*l) return 1;
   }
   return 0;
 }
 
+/* What a capsule asks of the system is listed in system.tsv: function, then why. Nothing more, and nothing unused. */
 static void check_symbols(const char *src, result *r) {
-  char o[PATH_LEN], log[PATH_LEN], l[300], bad[200] = "";
+  static const char *const FREE[] = {"memcpy", "memset", "memmove", "memcmp", "bcmp", "memchr", "strlen", "strcmp", "strchr", "strrchr"};
+  char o[PATH_LEN], log[PATH_LEN], l[300], bad[200] = "", table[PATH_LEN], asked[64][64];
+  int count = 0, used = 0;
+  FILE *t = fopen(text(table, "%s/system.tsv", dir), "r");
+  while (t && count < 64 && fgets(l, sizeof l, t)) {
+    char why[200] = "";
+    if (sscanf(l, "%63s %199[^\n]", asked[count], why) == 2) count++; else snprintf(bad, sizeof bad, "%.60s, without a reason in system.tsv", l);
+  }
+  if (t) fclose(t);
   text(o, "%s/sym.o", tmp), text(log, "%s/sym.log", tmp);
-  if (RUN(log, 30, "clang", "-O2", "-fPIC", "-c", (char *)src, "-o", o) || RUN(log, 10, "nm", "-u", o)) {
+  if (RUN(log, 30, "clang", "-O1", "-fno-builtin", "-fPIC", include_own, "-c", (char *)src, "-o", o) || RUN(log, 10, "nm", "-u", o)) {
     set(r, "safety/no-system", "Inspected", CAP_FAIL, "does not build");
     return;
   }
@@ -240,40 +327,46 @@ static void check_symbols(const char *src, result *r) {
   while (f && fgets(l, sizeof l, f)) {
     char s[200] = "";
     sscanf(l, " U %199s", s);
-    if (*s && strcmp(s, "memcpy") && strcmp(s, "memset") && strcmp(s, "memmove") && strcmp(s, "memcmp") && strcmp(s, "bcmp") && strcmp(s, "memchr") && strcmp(s, "strlen") && !is_port(s)) snprintf(bad, sizeof bad, "%s", s);
+    int known = !*s || is_port(s);
+    for (size_t i = 0; i < sizeof FREE / sizeof *FREE; i++) known |= !strcmp(s, FREE[i]);
+    for (int i = 0; i < count; i++) if (!strcmp(s, asked[i])) known = 1, used++;
+    if (!known) snprintf(bad, sizeof bad, "%s", s);
   }
   if (f) fclose(f);
   if (*bad) set(r, "safety/no-system", "Inspected", CAP_FAIL, "calls `%s`", bad);
-  else set(r, "safety/no-system", "Inspected", CAP_PASS, *uses[0] ? "calls only the capsules it declares" : "calls nothing outside itself");
+  else if (used < count) set(r, "safety/no-system", "Inspected", CAP_FAIL, "system.tsv lists %d functions it does not call", count - used);
+  else if (count) set(r, "safety/no-system", "Inspected", CAP_PASS, "calls the %d system functions it declares", count);
+  else set(r, "safety/no-system", "Inspected", CAP_PASS, use_count ? "calls only the capsules it is built on" : "calls nothing outside itself");
 }
 
 static void check_sanitizers(const char *src, result *r) {
   char exe[PATH_LEN], log[PATH_LEN], main_c[PATH_LEN], judge_c[PATH_LEN], e[300];
-  text(exe, "%s/san", tmp), text(log, "%s/san.log", tmp), text(main_c, "%s/san.c", tmp), text(judge_c, "%s/judge.c", dir);
-  char *real = realpath(dir, NULL);
-  FILE *f = fopen(main_c, "w");
-  if (!real || !f) { set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
-  fprintf(f, "#include <stdio.h>\n#include <stdlib.h>\n#include \"%s/../../include/capsule.h\"\n#include \"%s/capsule.h\"\n"
-             "#define SANDBOX_SANITIZER\n#include \"%.*s/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
-             "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
-             "for (size_t i = 0; i < j->count; i++) j->checks[i].check((cap_fn)%s, w, sizeof w);\n", real, real, (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__, name);
-  char echo_c[PATH_LEN], kept_[PATH_LEN];
-  const int echoing = !access(text(echo_c, "%s/echo.c", dir), R_OK);
-  if (echoing && !access(text(kept_, "%s/echo.bin", real), R_OK)) /* each situation in a piece of its own size */
-    fprintf(f, "FILE *k = fopen(\"%s\", \"rb\"); unsigned n; int part = 0; char *out = malloc(1 << 20); const cap_echo *e = capsule_echo();\n"
-               "for (; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) return 9; if (part %% 2) e->answer((cap_fn)%s, s, n, out, 1 << 20); free(s); }\n", kept_, name);
-  fputs("return 0; }\n", f);
-  free(real);
-  fclose(f);
+  text(exe, "%s/san", tmp), text(log, "%s/san.log", tmp), text(main_c, "%s/san.c", tmp), text(judge_c, "%s/at%s/judge.c", home, dir);
   setenv("ASAN_OPTIONS", "detect_leaks=0:symbolize=0", 1), setenv("UBSAN_OPTIONS", "symbolize=0", 1);
-  char *build[8 + 13] = {"clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", main_c, judge_c, (char *)src, "-o", exe};
-  int parts = 11;
-  for (int i = 0; i < 8 && *uses[i]; i++) build[parts++] = uses[i];
-  if (echoing) build[parts++] = echo_c;
-  int bad = run(log, 60, build);
-  if (bad) { set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers"); return; }
+  if (edge) {
+    report *said = shared(sizeof *said);
+    if (BUILD(log, 60, "clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", "-pthread", "-o", exe, (char *)src)) { set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers"); return; }
+    judge_edge(exe, said), set(r, "safety/undefined-behavior", "Compared", CAP_PASS, "every scenario clean under ASan and UBSan");
+    for (int i = 0; i < said->count; i++) if (said->r[i].verdict == CAP_FAIL) set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "%s: %.200s", said->r[i].id, said->r[i].why);
+    return;
+  }
+  FILE *f = fopen(main_c, "w");
+  if (!f) { set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "no room for the driver"); return; }
+  fprintf(f, "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stdio.h>\n#include <capsule_c/judge.h>\n"
+             "#define SANDBOX_SANITIZER\n#include \"%.*s/sandbox.h\"\n__attribute__((constructor(101))) static void before(void) { sandbox(); }\n"
+             "cap_fn cap_symbol(const char *s) { cap_fn f; *(void **)&f = dlsym(RTLD_DEFAULT, s); return f; }\n"
+             "static void hear(const cap_judge *j, const char *path) { /* each situation in a piece of its own size */\n"
+             "FILE *k = fopen(path, \"rb\"); unsigned n; char *out = malloc(1 << 20);\n"
+             "for (int part = 0; k && fread(&n, 4, 1, k) == 1; part++) { char *s = malloc(n); if (fread(s, 1, n, k) != n) exit(9); if (part %% 2) j->answer(cap_symbol(j->symbol), s, n, out, 1 << 20); free(s); } }\n"
+             "int main(void) { static char w[400]; const cap_judge *j = capsule_judge();\n"
+             "for (size_t i = 0; i < j->count; i++) if (j->checks[i].check(cap_symbol(j->symbol), w, sizeof w) == CAP_FAIL) return puts(w), 8;\n"
+             "if (j->answer) hear(j, \"%s/cases.bin\"), hear(j, \"%s/echo.bin\");\nreturn 0; }\n",
+          (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__, dir, dir);
+  fclose(f);
+  int bad = BUILD(log, 60, "clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-w", "-rdynamic", main_c, judge_c, (char *)src, "-o", exe);
+  if (bad) { line_with(log, "error", e, sizeof e), set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "does not build with sanitizers: %s", e); return; }
   bad = RUN(log, 60, exe);
-  line_with(log, bad ? "rror" : "\n", e, sizeof e);
+  line_with(log, bad && bad != 8 ? "rror" : "", e, sizeof e);
   if (bad == -SIGSYS) set(r, "safety/undefined-behavior", "Compared", CAP_UNRESOLVED, "stopped by the sandbox");
   else if (bad) set(r, "safety/undefined-behavior", "Compared", CAP_FAIL, "%s", *e ? e : "stopped under sanitizers");
   else set(r, "safety/undefined-behavior", "Compared", CAP_PASS, "every scenario clean under ASan and UBSan");
@@ -282,16 +375,18 @@ static void check_sanitizers(const char *src, result *r) {
 static void check_targets(const char *src, result *r) {
   static const char *const T[] = {"x86_64-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-linux-gnu", "x86_64-apple-macos11", "arm64-apple-macos11"};
   char log[PATH_LEN], t[80], e[300], header[PATH_LEN];
+  if (!access(text(log, "%s/system.tsv", dir), R_OK)) { set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "it talks to the system, and only Linux has a version so far"); return; }
   text(log, "%s/target.log", tmp), text(header, "%s/string.h", tmp);
   /* the other systems' headers are not here: these functions are the same, and exist, in all of them */
   FILE *f = fopen(header, "w");
   if (!f) { set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "no room for string.h"); return; }
   fputs("#pragma once\n#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memmove(void *, const void *, size_t);\n"
-        "void *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nvoid *memchr(const void *, int, size_t);\nsize_t strlen(const char *);\n", f);
+        "void *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nvoid *memchr(const void *, int, size_t);\nsize_t strlen(const char *);\n"
+        "int strcmp(const char *, const char *);\nchar *strchr(const char *, int);\nchar *strrchr(const char *, int);\n", f);
   fclose(f);
   for (int i = 0; i < 5; i++) {
     snprintf(t, sizeof t, "--target=%s", T[i]);
-    if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
+    if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, include_own, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
       line_with(log, "error", e, sizeof e);
       set(r, "portability/builds", "Inspected", CAP_FAIL, "%s: %s", T[i], strstr(e, "error") ? strstr(e, "error") : e);
       return;
@@ -300,19 +395,18 @@ static void check_targets(const char *src, result *r) {
   set(r, "portability/builds", "Inspected", CAP_PASS, "Linux, Windows and macOS, x64 and ARM: 5 targets");
 }
 
+static double budget(const char *key);
 static void check_stack(const char *src, result *r) {
   char o[PATH_LEN], su[PATH_LEN], log[PATH_LEN], l[400];
   long most = -1, limit = -1;
   text(o, "%s/stack.o", tmp), text(su, "%s/stack.su", tmp), text(log, "%s/stack.log", tmp);
-  RUN(log, 30, "clang", "-O2", "-fstack-usage", "-c", (char *)src, "-o", o);
+  RUN(log, 30, "clang", "-O2", "-fstack-usage", include_own, "-c", (char *)src, "-o", o);
   FILE *f = fopen(su, "r");
   while (f && fgets(l, sizeof l, f)) { char *t = strchr(l, '\t'); if (t && atol(t) > most) most = atol(t); }
   if (f) fclose(f);
-  f = fopen(text(log, "%s/budget.tsv", dir), "r");
-  while (f && fgets(l, sizeof l, f)) sscanf(l, "stack\t%ld", &limit);
-  if (f) fclose(f);
-  if (most < 0 || limit < 0) set(r, "efficiency/stack", "Counted", CAP_UNRESOLVED, "no measure or no `stack` in budget.tsv");
-  else set(r, "efficiency/stack", "Counted", most <= limit ? CAP_PASS : CAP_FAIL, "%ld bytes, limit %ld", most, limit);
+  limit = (long)budget("stack");
+  if (most < 0 || limit < 0) set(r, "efficiency/stack", "Counted", CAP_UNRESOLVED, "%ld bytes; no record in budget.tsv", most);
+  else set(r, "efficiency/stack", "Counted", most <= limit ? CAP_PASS : CAP_FAIL, "%ld bytes, record %ld", most, limit);
 }
 
 static void check_proof(const char *src, result *r) {
@@ -322,7 +416,7 @@ static void check_proof(const char *src, result *r) {
   text(e, "%s/usr/lib/x86_64-linux-gnu:%s/usr/lib", tools, tools);
   /* The book of proofs: one line per proof, by the content of everything it read, for every worktree. */
   char *real = realpath(dir, NULL), inc[PATH_LEN], book[PATH_LEN], header[PATH_LEN], one[PATH_LEN], key[80] = "", kept[300] = "";
-  text(inc, "%s/../../include/prove.h", real ? real : "."), text(header, "%s/capsule.h", dir), text(one, "%s/one.c", tmp);
+  text(inc, "%s/capsule_c/prove.h", include_harness + 2), text(header, "%s/capsule.h", dir), text(one, "%s/one.c", tmp);
   char *from = realpath(src, NULL);
   FILE *o = fopen(one, "w");
   if (!o || !real || !from) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no room for the proof"); return; }
@@ -356,8 +450,8 @@ static void cpu(char *out, size_t size) {
   snprintf(out, size, "%s", strchr(l, ':') ? strchr(l, ':') + 2 : "unknown");
 }
 
-/* Subject and reference side by side, median of 41 rounds. */
-static void measure(const char *so, double out[2]) {
+/* Subject and reference side by side, median of 41 rounds in a fresh process. */
+static int measure_once(const char *so, double out[2]) {
   double *m = shared(2 * sizeof *m);
   pid_t p = fork();
   if (p == 0) {
@@ -367,7 +461,7 @@ static void measure(const char *so, double out[2]) {
     sandbox();
     cap_fn f[2] = {load_subject(so, j->symbol), j->reference};
     static double t[2][41];
-    if (!f[0]) _exit(1);
+    if (!f[0] || !j->work || j->units < 1) _exit(1);
     const int sides = f[1] ? 2 : 1; /* recorded answers have no function to time */
     for (int k = 0; k < 41; k++)
       for (int w = 0; w < sides; w++) {
@@ -381,8 +475,22 @@ static void measure(const char *so, double out[2]) {
     for (int w = 0; w < 2; w++) qsort(t[w], 41, sizeof(double), by_value), m[w] = t[w][20];
     _exit(0);
   }
-  waitpid(p, NULL, 0);
+  int status;
+  int ok = p > 0 && waitpid(p, &status, 0) == p && !status && m[0] > 0;
   memcpy(out, m, 2 * sizeof *m);
+  munmap(m, 2 * sizeof *m);
+  return ok;
+}
+
+/* Use the same fixed sampling plan when setting a record and when testing it.
+ * A single busy interval or unusually fast run cannot set the verdict. */
+static void measure(const char *so, double out[2]) {
+  double runs[3][2];
+  for (int i = 0; i < 3; i++) {
+    if (!measure_once(so, runs[i])) { out[0] = out[1] = 0; return; }
+  }
+  qsort(runs, 3, sizeof runs[0], by_value);
+  memcpy(out, runs[1], sizeof runs[1]);
 }
 
 static double record_of(const char *model) {
@@ -413,9 +521,24 @@ static void print(const report *a, int json, double ms) {
 
 static int build_clang(const char *src, const char *so) {
   char log[PATH_LEN];
-  char *argv[8 + 9] = {"clang", "-O2", "-ffp-contract=off", "-shared", "-fPIC", (char *)src, "-o", (char *)so};
-  for (int i = 0; i < 8 && *uses[i]; i++) argv[8 + i] = uses[i];
-  return run(text(log, "%s/clang.log", tmp), 60, argv);
+  text(log, "%s/clang.log", tmp);
+  if (edge) return BUILD(log, 60, "clang", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Werror", "-pthread", "-o", (char *)so, (char *)src);
+  return BUILD(log, 60, "clang", "-O2", "-ffp-contract=off", "-shared", "-fPIC", (char *)src, "-o", (char *)so);
+}
+
+/* Last and alone: other work would disturb it. */
+static void check_time(const char *so, report *all) {
+  double t[2] = {0, 0};
+  char model[200];
+  result *r = &all->r[all->count++];
+  cpu(model, sizeof model);
+  const cap_judge *j = edge ? NULL : load_judge();
+  if (!j || !j->work) { set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "the judge gives nothing to time"); return; }
+  measure(so, t);
+  const double best = record_of(model);
+  if (t[0] <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "could not complete three timing runs");
+  else if (best <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns; no record for this CPU", t[0]);
+  else set(r, "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
 }
 
 /* `proof` off: the slow proof is left out, and says so nowhere, so only calibration may ask for that. */
@@ -426,18 +549,13 @@ static int full(const char *src, report *all, int timing, int proof) {
   pid_t p[5];
   const int tasks = proof ? 5 : 4;
   for (int i = 0; i < tasks; i++) if ((p[i] = fork()) == 0) { task[i](src, &side->r[i]); _exit(0); }
-  if (build_clang(src, text(so, "%s/full.so", tmp))) memset(all, 0, sizeof *all);
+  memset(all, 0, sizeof *all);
+  if (build_clang(src, text(so, "%s/full.so", tmp))) set(&all->r[all->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang");
+  else if (edge) judge_edge(so, all);
   else judge(so, all, 20), starve(so, all), echoes(so, all);
   for (int i = 0; i < tasks; i++) waitpid(p[i], NULL, 0), all->r[all->count++] = side->r[i];
   set(&all->r[all->count++], "portability/same-result", "Compared", CAP_UNRESOLVED, "ran on Linux x64 only; Windows, macOS and ARM never ran it");
-  if (timing) { /* last and alone: the others would disturb it */
-    double t[2] = {0, 0};
-    char model[200];
-    cpu(model, sizeof model), measure(so, t);
-    double best = record_of(model);
-    if (t[0] <= 0 || best <= 0) set(&all->r[all->count++], "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns; no record for this CPU", t[0]);
-    else set(&all->r[all->count++], "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
-  }
+  if (timing) check_time(so, all);
   munmap(side, sizeof *side);
   for (int i = 0; i < all->count; i++) if (all->r[i].verdict == CAP_FAIL) return 1;
   return 0;
@@ -445,13 +563,7 @@ static int full(const char *src, report *all, int timing, int proof) {
 
 /* -- Does anything notice? ---------------------------------------------------------------------- */
 
-static void clean(void) {
-  DIR *d = opendir(tmp);
-  char p[PATH_LEN];
-  for (struct dirent *e; d && (e = readdir(d));) if (e->d_name[0] != '.') unlink(text(p, "%s/%s", tmp, e->d_name));
-  if (d) closedir(d);
-  rmdir(tmp);
-}
+static void clean(void) { RUN("/dev/null", 20, "rm", "-rf", tmp); }
 
 /* A run ended by force leaves its files in memory. The next one removes them. */
 static void sweep(void) {
@@ -523,12 +635,9 @@ static int find_mutants(const char *s, mutant *m, int max) {
 }
 
 static int put_mutant(const char *path, const char *s, const mutant *m) {
-  char *real = realpath(dir, NULL);
   FILE *o = fopen(path, "w");
-  if (!o || !real) return 0;
-  fprintf(o, "#include \"%s/capsule.h\"\n", real), free(real);
-  for (int k = 0; k < m->at; k++) if (strncmp(s + k, "#include \"capsule.h\"", 20)) fputc(s[k], o); else k += 19;
-  fprintf(o, "%s%s", m->to, s + m->at + m->len);
+  if (!o) return 0;
+  fprintf(o, "%.*s%s%s", m->at, s, m->to, s + m->at + m->len);
   return !fclose(o);
 }
 
@@ -540,7 +649,16 @@ static void show_mutant(const char *s, const mutant *m) {
 }
 
 /* Plants every defect; survived[i] says that nobody noticed number i. */
-static int plant(const char *src, char *s, size_t room, mutant *m, int max, char **survived) {
+static int accepts_with_clang(const char *src, report *r) {
+  char so[PATH_LEN];
+  memset(r, 0, sizeof *r);
+  if (build_clang(src, text(so, "%s/clang.so", tmp))) return 0;
+  judge(so, r, 2), echoes(so, r);
+  for (int k = 0; k < r->count; k++) if (r->r[k].verdict != CAP_PASS) return 0;
+  return 1;
+}
+
+static int plant(const char *src, char *s, size_t room, mutant *m, int max, int with_clang, char **survived) {
   FILE *f = fopen(src, "r");
   size_t len = f ? fread(s, 1, room - 1, f) : 0;
   if (f) fclose(f);
@@ -560,7 +678,42 @@ static int plant(const char *src, char *s, size_t room, mutant *m, int max, char
       _exit(0);
     }
   while (wait(NULL) > 0) {}
+  if (!with_clang || edge || !strstr(s, "__TINYC__")) return n;
+  for (int w = 0; w < JOBS; w++) /* TinyCC did not see all of this code: Clang judges what it let through */
+    if (fork() == 0) {
+      report *r = shared(sizeof *r);
+      char path[PATH_LEN];
+      text(path, "%s/m%d.c", tmp, w), snprintf(tmp + strlen(tmp), 8, "/m%d", w), mkdir(tmp, 0700);
+      for (int i = w; i < n; i += JOBS) if ((*survived)[i] && put_mutant(path, s, &m[i])) (*survived)[i] = (char)accepts_with_clang(path, r);
+      clean(), _exit(0);
+    }
+  while (wait(NULL) > 0) {}
   return n;
+}
+
+/* The records of budget.tsv: `key<TAB>number`, and `ns<TAB>number<TAB>CPU`. They only get better. */
+static double budget(const char *key) {
+  char path[PATH_LEN], l[400], k[40];
+  double v, found = -1;
+  FILE *f = fopen(text(path, "%s/budget.tsv", dir), "r");
+  while (f && fgets(l, sizeof l, f)) if (sscanf(l, "%39s %lf", k, &v) == 2 && !strcmp(k, key)) found = v;
+  if (f) fclose(f);
+  return found;
+}
+
+static void put_budget(const char *key, double value, const char *cpu_name) {
+  static char old[1 << 14];
+  char path[PATH_LEN], line[400];
+  const size_t n = strlen(key);
+  slurp(text(path, "%s/budget.tsv", dir), old, sizeof old);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  for (char *l = strtok(old, "\n"); l; l = strtok(NULL, "\n")) {
+    const char *last = strrchr(l, '\t');
+    if (strncmp(l, key, n) || l[n] != '\t' || (*cpu_name && (!last || strcmp(last + 1, cpu_name)))) fprintf(f, "%s\n", l);
+  }
+  snprintf(line, sizeof line, "%s\t%.0f%s%s", key, value, *cpu_name ? "\t" : "", cpu_name);
+  fprintf(f, "%s\n", line), fclose(f);
 }
 
 static int mutate(const char *src) {
@@ -568,41 +721,73 @@ static int mutate(const char *src) {
   static mutant m[4096];
   char *survived;
   double t = now_ms();
-  int n = plant(src, s, sizeof s, m, 4096, &survived), alive = 0;
+  int n = plant(src, s, sizeof s, m, 4096, 1, &survived), alive = 0;
   for (int i = 0; i < n; i++) if (survived[i]) show_mutant(s, &m[i]), alive++;
-  printf("mutation: %d of %d planted defects noticed in %.0f ms\n", n - alive, n, now_ms() - t);
-  return alive > 0;
+  const double allowed = budget("unnoticed");
+  printf("mutation: %d of %d planted defects noticed in %.0f ms", n - alive, n, now_ms() - t);
+  if (alive && allowed >= 0) printf("; %d pass unnoticed, record %.0f", alive, allowed);
+  puts("");
+  return !alive ? 0 : allowed < 0 ? 2 : alive > allowed;
+}
+
+/* Keeps what is better than the records. A worse number is never written: that takes a person and a reason. */
+static int record(const char *src) {
+  static char s[1 << 18];
+  static mutant m[4096];
+  char so[PATH_LEN], model[200], *survived;
+  double t[2] = {0, 0}, alive = 0;
+  report *r = shared(sizeof *r);
+  if (fast(src, "fast", r)) { printf("%s: not accepted, nothing to record\n", name); return 1; }
+  cpu(model, sizeof model);
+  const cap_judge *j = edge ? NULL : load_judge();
+  if (j && j->work && !build_clang(src, text(so, "%s/full.so", tmp))) measure(so, t);
+  check_stack(src, &r->r[0]);
+  const int n = plant(src, s, sizeof s, m, 4096, 1, &survived);
+  for (int i = 0; i < n; i++) alive += survived[i];
+  const struct { const char *key; double now, best; const char *cpu; } R[] = {
+      {"ns", t[0], record_of(model), model}, {"stack", atof(r->r[0].why), budget("stack"), ""}, {"unnoticed", alive, budget("unnoticed"), ""}};
+  for (int i = 0; i < 3; i++) {
+    if (!i && t[0] <= 0) continue;
+    const int better = i ? R[i].best < 0 || R[i].now < R[i].best : R[i].best <= 0 || R[i].now < R[i].best;
+    if (better) put_budget(R[i].key, R[i].now, R[i].cpu);
+    printf("  %s %-10s %.0f%s\n", better ? "+" : " ", R[i].key, R[i].now, better ? ", new record" : ", not better than the record");
+  }
+  return 0;
 }
 
 #include "echo.h"
 #include "lab.h"
 #include "shape.h"
+#include "repo.h"
 
 int main(int argc, char **argv) {
-  char src[PATH_LEN], judge_c[PATH_LEN], echo_c[PATH_LEN], log[PATH_LEN];
+  char src[PATH_LEN], judge_c[PATH_LEN], log[PATH_LEN];
   int json = argc > 3 && !strcmp(argv[3], "--json"), code = 2;
-  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|record|lab DIR [options]\n"); return 2; }
+  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|holdout|record|time|lab|build|repo DIR [options]\n"); return 2; }
   prctl(PR_SET_DUMPABLE, 0); /* wrong code crashes here all the time: a dump of each one would take longer than the judging */
-  snprintf(dir, sizeof dir, "%s", argv[2]);
-  while (*dir && dir[strlen(dir) - 1] == '/') dir[strlen(dir) - 1] = 0;
-  snprintf(name, sizeof name, "%s", strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir);
+  char *real = realpath(argv[2], NULL);
+  if (!real) { fprintf(stderr, "capc: no folder %s\n", argv[2]); return 2; }
+  snprintf(dir, sizeof dir, "%s", real), free(real);
+  snprintf(name, sizeof name, "%s", strrchr(dir, '/') + 1);
+  text(include_harness, "-I%.*s/../include", (int)(strrchr(__FILE__, '/') - __FILE__), __FILE__), text(include_own, "-I%s", dir);
   const char *t = getenv("CAPC_TOOLS");
   snprintf(tools, sizeof tools, "%s%s", t ? t : getenv("HOME"), t ? "" : "/.cache/capsule-c/tools/root");
   sweep();
   snprintf(tmp, sizeof tmp, "/dev/shm/capc-%d-XXXXXX", (int)getpid()); /* memory, not the disk */
   if (!mkdtemp(tmp)) { perror("mkdtemp"); return 2; }
+  if (!strcmp(argv[1], "repo")) { code = repo(argc > 4 && !strcmp(argv[3], "--commit") ? argv[4] : NULL), clean(); return code; }
   text(src, "%s/%s.c", dir, name), text(judge_c, "%s/judge.c", dir), text(judge_so, "%s/judge.so", tmp), text(log, "%s/judge.log", tmp);
-  char path_[PATH_LEN];
-  FILE *list = fopen(text(path_, "%s/uses.txt", dir), "r");
-  char used[64];
-  for (int i = 0; list && i < 8 && fscanf(list, "%63s", used) == 1; i++) text(uses[i], "%s/../%s/%s.c", dir, used, used);
-  if (list) fclose(list);
-  text(log, "%s/judge.log", tmp);
-  char *build[8 + 14] = {"clang", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-shared", "-fPIC", judge_c, "-o", judge_so};
-  int parts = 11;
-  for (int i = 0; i < 8 && *uses[i]; i++) build[parts++] = uses[i];
-  if (!access(text(echo_c, "%s/echo.c", dir), R_OK)) build[parts++] = echo_c;
-  if (run(log, 60, build)) {
+  read_uses(dir), to_memory();
+  text(judge_c, "%s/at%s/judge.c", tmp, dir);
+  if (!strcmp(argv[1], "build")) {
+    edge = 1, code = argc < 4 ? 2 : build_clang(src, argv[3]);
+    if (code) line_with(text(log, "%s/clang.log", tmp), "error", tools, sizeof tools), fprintf(stderr, "capc: %s\n", argc < 4 ? "build DIR OUTPUT" : tools);
+    clean();
+    return code ? 1 : 0;
+  }
+  char script[PATH_LEN];
+  edge = !access(text(script, "%s/judge.sh", dir), R_OK);
+  if (!edge && BUILD(log, 60, "clang", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-shared", "-fPIC", judge_c, "-o", judge_so)) {
     char e[300];
     line_with(log, "error", e, sizeof e);
     fprintf(stderr, "capc: the judge does not build: %s\n", e), clean();
@@ -616,25 +801,32 @@ int main(int argc, char **argv) {
     code = shape(src, r, verbose), print(r, 0, now_ms() - start);
   } else if (!strcmp(argv[1], "fast")) code = fast(src, "fast", r), print(r, json, now_ms() - start);
   else if (!strcmp(argv[1], "check")) {
-    code = full(src, r, 1, 1), print(r, json, now_ms() - start);
+    const int untimed = argc > 3 && !strcmp(argv[3], "--untimed");
+    code = full(src, r, !untimed, 1), print(r, json, now_ms() - start);
     for (int i = 0; !code && i < r->count; i++) if (r->r[i].verdict == CAP_UNRESOLVED) code = 2;
   } else if (!strcmp(argv[1], "calibrate")) code = calibrate();
   else if (!strcmp(argv[1], "mutate")) code = mutate(src);
+  else if (!strcmp(argv[1], "holdout")) code = holdout(src, argc - 3, argv + 3, r);
   else if (!strcmp(argv[1], "echo")) {
     int seconds = 20;
+    const char *against = NULL;
     uint64_t seed = 1;
-    for (int i = 3; i + 1 < argc; i += 2) if (!strcmp(argv[i], "--seconds")) seconds = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], NULL, 0);
-    code = echo(src, seconds, seed);
+    const char *proposal = argc == 5 && !strcmp(argv[3], "--propose") ? argv[4] : NULL;
+    int audit = proposal || (argc == 4 && !strcmp(argv[3], "--audit"));
+    for (int i = 3; !audit && i < argc; i += 2) {
+      if (i + 1 < argc && !strcmp(argv[i], "--seconds")) seconds = atoi(argv[i + 1]);
+      else if (i + 1 < argc && !strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], NULL, 0);
+      else if (i + 1 < argc && !strcmp(argv[i], "--against")) against = argv[i + 1];
+      else { fprintf(stderr, "capc: use --audit, --propose DIR or [--against VARIANT.c] [--seconds N] [--seed N]\n"); clean(); return 2; }
+    }
+    if (seconds < 1) { fprintf(stderr, "capc: positive seconds required\n"); clean(); return 2; }
+    code = audit ? audit_oracle(proposal) : echo(src, seconds, seed, against);
   }
-  else if (!strcmp(argv[1], "record")) {
-    char so[PATH_LEN], model[200], path[PATH_LEN];
-    double m[2] = {0, 0};
-    cpu(model, sizeof model);
-    if (!fast(src, "fast", r) && !build_clang(src, text(so, "%s/full.so", tmp))) measure(so, m);
-    double best = record_of(model);
-    FILE *f = m[0] > 0 && (best <= 0 || m[0] < best) ? fopen(text(path, "%s/budget.tsv", dir), "a") : NULL;
-    if (f) fprintf(f, "ns\t%.0f\t%s\n", m[0], model), fclose(f), code = 0;
-    printf("%s: %.0f ns%s\n", name, m[0], f ? ", new record" : ", not a new record");
+  else if (!strcmp(argv[1], "record")) code = record(src);
+  else if (!strcmp(argv[1], "time")) {
+    char so[PATH_LEN];
+    if (build_clang(src, text(so, "%s/full.so", tmp))) set(&r->r[r->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang"); else check_time(so, r);
+    print(r, json, now_ms() - start), code = r->r[0].verdict == CAP_FAIL ? 1 : r->r[0].verdict == CAP_UNRESOLVED ? 2 : 0;
   } else if (!strcmp(argv[1], "lab")) {
     char from[PATH_LEN];
     int live = 0, judge_only = 0, prove = 0;
@@ -651,9 +843,16 @@ int main(int argc, char **argv) {
     code = lab_main(from, live, judge_only, prove);
   } else if (!strcmp(argv[1], "watch")) {
     struct timespec last = {0, 0};
+    struct stat seen[2] = {0};
     for (;;) {
       struct stat st;
-      if (!stat(src, &st) && (st.st_mtim.tv_sec != last.tv_sec || st.st_mtim.tv_nsec != last.tv_nsec))
+      int changed = 0;
+      for (int k = 0; k < 2; k++) {
+        struct stat current;
+        current_revision(k, &current);
+        if (!same_revision(&seen[k], &current)) seen[k] = current, changed = 1;
+      }
+      if (!stat(src, &st) && (changed || st.st_mtim.tv_sec != last.tv_sec || st.st_mtim.tv_nsec != last.tv_nsec))
         last = st.st_mtim, start = now_ms(), fast(src, "watch", r), print(r, json, now_ms() - start);
       usleep(20000);
     }
