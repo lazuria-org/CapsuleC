@@ -101,10 +101,14 @@ time. A live game still needs a host-owned state arena, an explicit migration fo
 point to switch code. C scratch builds use RAM. The optional JVM queue keeps classes and answers in a
 separate configurable cache.
 
+For a program with `judge.sh`, only the proof translation unit exposes its entry as
+`cap_program_main`. A proof supplies its own `main` and can exercise the command with
+bounded arguments or call a specific helper. Describe that scope in `prove.c`.
 CBMC receives the linked translation units. Its cache fingerprints the preprocessed inputs, tool binary
 and loop bound. The default unwind limit is 36. A proof may declare a larger bound with a comment like
 `/* capc-unwind: 66 */` in `prove.c`. Unwinding assertions stay on. A timeout after 240 seconds leaves the
 proof unresolved. Proof claims apply only to the assumptions and properties of the declared model.
+Calibration of a deliberately broken example has a separate 480 second allowance. A timeout is reported as inconclusive and fails the calibration. A passing calibration requires an actual rejection by the named criterion.
 
 Every safety criterion runs before a program exists: strict warnings, two static analyzers, sanitizers over the
 recorded situations, and proofs. The program that ships carries none of them and pays for none of them.

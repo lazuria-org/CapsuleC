@@ -18,4 +18,22 @@ says() { if grep -Eq "^  [$3] safety/bounds +Proved +.*$4" "$W/$2.out"; then ech
 says "what is not a number does not fit in a whole one" forgets_nan x "float to signed integer"
 says "a conversion that covers every number is proved" every_number + "0 failed"
 says "a whole number may wrap when the cast is written" wraps + "[1-9][0-9]* conversions wrap"
+# A command has its own main. The proof calls it in the same translation unit.
+for n in accepts rejects; do
+  mkdir "$W/$n"
+  echo '/* Return the first digit. */' > "$W/$n/capsule.h"
+  printf '#!/bin/bash\necho "+ program/build executable"\n' > "$W/$n/judge.sh"
+  echo "int main(int argc, char **argv) { return argc > 1 ? argv[1][$([[ $n == accepts ]] && echo 0 || echo 2)] - '0' : 0; }" > "$W/$n/$n.c"
+  cat > "$W/$n/prove.c" <<'PROOF'
+int main(void) {
+  char one[] = "1";
+  char *args[] = {"example", one, 0};
+  int result = cap_program_main(2, args);
+  __CPROVER_assert(result == 1, "one digit");
+}
+PROOF
+  ./capc check "$W/$n" --untimed > "$W/$n.out" 2>&1
+done
+says "a proof can exercise the actual command" accepts + "0 failed"
+says "an invalid command access fails its proof" rejects x "bounds|dereference|one digit"
 exit $bad

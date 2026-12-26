@@ -52,6 +52,7 @@ static char include_harness[PATH_LEN], include_own[PATH_LEN]; /* -I flags */
 static char uses[MAX_USES][PATH_LEN]; /* folders of the capsules this one is built on, read from its #include lines */
 static char home[128]; /* the first `tmp`: work done in parallel has one of its own below it */
 static int use_count, edge; /* edge: a program that talks to the system, judged from outside by judge.sh */
+static int proof_seconds = 240;
 static const char *const WORD[] = {"unresolved", "pass", "fail"};
 
 static double now_ms(void) {
@@ -508,7 +509,12 @@ static void check_proof(const char *src, result *r) {
   char *from = realpath(src, NULL);
   FILE *o = fopen(one, "w");
   if (!o || !real || !from) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no room for the proof"); return; }
-  fprintf(o, "#include \"%s\"\n#include \"%s\"\n#include \"%s/prove.c\"\n", inc, from, real), fclose(o), free(real), free(from);
+  fprintf(o, "#include \"%s\"\n", inc);
+  if (edge) fputs("#define main cap_program_main\n", o);
+  fprintf(o, "#include \"%s\"\n", from);
+  if (edge) fputs("#undef main\n", o);
+  fprintf(o, "#include \"%s/prove.c\"\n", real);
+  fclose(o), free(real), free(from);
   /* Use the same include directories and translation units for the key and the proof.
    * -P leaves checkout paths out of preprocessor line markers. */
   char unwind[16] = "36", arg[96];
@@ -530,7 +536,7 @@ static void check_proof(const char *src, result *r) {
   line_with(book, "failed (", kept, sizeof kept);
   if (*kept) { set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s (from the book)", kept); return; }
   setenv("LD_LIBRARY_PATH", e, 1);
-  int c = BUILD(log, 240, bin, one, "--unwind", unwind, "--unwinding-assertions", "--bounds-check", "--pointer-check",
+  int c = BUILD(log, proof_seconds, bin, one, "--unwind", unwind, "--unwinding-assertions", "--bounds-check", "--pointer-check",
               "--undefined-shift-check", "--signed-overflow-check", "--div-by-zero-check", "--pointer-overflow-check", "--conversion-check", "--object-bits", "16", "--slice-formula", "--drop-unused-functions");
   if ((c == 0 || c == 10) && said_by_cbmc(log, e, sizeof e)) {
     set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s", e);
@@ -540,7 +546,8 @@ static void check_proof(const char *src, result *r) {
     if (f) fprintf(f, "%s\n", e), fclose(f), rename(part, book);
   }
   else if (c == 10) set(r, "safety/bounds", "Proved", CAP_FAIL, "%s", e);
-  else set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, c == -SIGALRM ? "no answer in 240 s" : "CBMC stopped (code %d)", c);
+  else if (c == -SIGALRM) set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no answer in %d s", proof_seconds);
+  else set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "CBMC stopped (code %d)", c);
 }
 
 static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
@@ -707,10 +714,17 @@ static int calibrate(void) {
     if (f) fclose(f);
     snprintf(tmp, sizeof tmp, "%.90s/c%d", base, i), mkdir(tmp, 0700);
     report *r = shared(sizeof *r);
+    proof_seconds = 480; /* Only this calibration child. Broken examples are never cached. */
     full(src, r, 0, !strcmp(want, "safety/bounds"));
-    const result *hit = NULL;
-    for (int k = 0; k < r->count; k++) if (r->r[k].verdict == CAP_FAIL && !strcmp(r->r[k].id, want)) hit = &r->r[k];
-    snprintf(said[i], sizeof *said, "%s %-20s %-28s %.400s", hit ? "+" : "x", e[i]->d_name, want, hit ? hit->why : "NOT REJECTED");
+    const result *hit = NULL, *pending = NULL;
+    for (int k = 0; k < r->count; k++) {
+      if (strcmp(r->r[k].id, want)) continue;
+      if (r->r[k].verdict == CAP_FAIL) hit = &r->r[k];
+      if (r->r[k].verdict == CAP_UNRESOLVED) pending = &r->r[k];
+    }
+    const char *detail = hit ? hit->why : pending ? pending->why : "NOT REJECTED";
+    snprintf(said[i], sizeof *said, "%s %-20s %-28s %s%.400s", hit ? "+" : "x", e[i]->d_name, want,
+             !hit && pending ? "INCONCLUSIVE " : "", detail);
     clean();
     _exit(0);
   }

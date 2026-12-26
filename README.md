@@ -13,7 +13,7 @@ Early draft. The idea and its limits are in [SPEC.md](SPEC.md).
 ./capc calibrate capsules/face_masks   # every broken example must be rejected for its own reason
 ./capc mutate capsules/face_masks      # breaks the code one token at a time
 ./capc shape capsules/face_masks       # every decision must change an answer or save time
-./capc shape capsules/X --with FILES  # which of these situations would show the decisions nothing shows yet
+./capc shape capsules/face_masks --with FILES  # which of these situations would show the decisions nothing shows yet
 ./capc echo DIR                       # explore situations and ask the oracle
 ./capc echo DIR --audit               # recheck every recorded answer without writing
 ./capc echo DIR --propose NEW_DIR     # reissue unchanged answers for review under a new oracle
