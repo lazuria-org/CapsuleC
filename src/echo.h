@@ -31,7 +31,7 @@ static void quiet_sandbox(void) { /* a refusal may complain, to nobody */
 
 static int ending(int st) {
   if (WIFEXITED(st)) return WEXITSTATUS(st) == 2 ? REFUSED : STRANGE;
-  return WTERMSIG(st) == SIGALRM ? HUNG : WTERMSIG(st) == SIGSEGV || WTERMSIG(st) == SIGBUS ? CRASHED : STRANGE;
+  return too_long(WTERMSIG(st)) ? HUNG : WTERMSIG(st) == SIGSEGV || WTERMSIG(st) == SIGBUS ? CRASHED : STRANGE;
 }
 
 /* How many echoes a batch has: as many as the challenger hears in a small part of the time a batch is given, so slow code
@@ -50,7 +50,7 @@ static void hear(const cap_judge *e, const char *symbol, const char *so, batch *
     pid_t p = fork();
     if (p == 0) {
       char *out = malloc(ANSWER), *end = cap_fence(ECHO_ROOM);
-      alarm(1), quiet_sandbox();
+      patience(1), quiet_sandbox();
       cap_fn f = load_subject(so, symbol);
       if (!f || !out) _exit(7);
       for (; b->current < b->n; b->current++) {
@@ -142,7 +142,7 @@ static void echoes(const char *so, report *out) {
   pid_t p = fork();
   if (p == 0) {
     char *buffer = malloc(ANSWER), *end = cap_fence(KEPT_ROOM);
-    alarm(5), quiet_sandbox();
+    patience(5), quiet_sandbox();
     cap_fn f = load_subject(so, j->symbol);
     if (!f || !buffer) _exit(7);
     for (int i = 0; i < rows; i++) {
@@ -226,7 +226,7 @@ static blob answer_of(const cap_judge *e, const char *symbol, const char *so, bl
   pid_t p = fork();
   if (p == 0) {
     char *end = cap_fence(KEPT_ROOM);
-    alarm(2), quiet_sandbox();
+    patience(2), quiet_sandbox();
     cap_fn f = load_subject(so, symbol);
     memcpy(end - s.n, s.p, s.n);
     if (!f) _exit(7);

@@ -204,7 +204,7 @@ static double time_one(int i, int tool, int rounds) {
   pid_t p = fork();
   if (p == 0) {
     static double t[256];
-    alarm(5), munmap(lab, sizeof *lab), sandbox();
+    patience(5), munmap(lab, sizeof *lab), sandbox();
     cap_fn f = load_subject(so, warm->symbol);
     if (!f) _exit(1);
     warm->work(f), warm->work(f);

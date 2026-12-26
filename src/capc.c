@@ -16,6 +16,7 @@
 #include "../include/capsule_c/echo_text.h"
 #include "../include/capsule_c/judge.h"
 #include "sandbox.h"
+#include <sys/time.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -33,6 +34,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Judged code is stuck after so many seconds of its own, not of a clock that also runs while others have the CPU. */
+static void patience(int seconds) {
+  setitimer(ITIMER_PROF, &(struct itimerval){.it_value.tv_sec = seconds}, NULL);
+  alarm((unsigned)seconds * 10); /* and it may not sleep for ever */
+}
+static int too_long(int sig) { return sig == SIGPROF || sig == SIGALRM; }
 
 enum { MAX_RESULTS = 64, JOBS = 8, PATH_LEN = 512, MAX_USES = 24, FLAGS = 24 };
 typedef struct { char id[40], seal[24], why[400]; int verdict; double ms; } result;
@@ -191,7 +199,7 @@ static void judge(const char *so, report *out, unsigned seconds) {
   memset(out, 0, sizeof *out);
   pid_t p = fork();
   if (p == 0) {
-    prctl(PR_SET_PDEATHSIG, SIGKILL), alarm(seconds);
+    prctl(PR_SET_PDEATHSIG, SIGKILL), patience(seconds);
     if (hidden) munmap(hidden, hidden_size);
     const cap_judge *j = warm ? warm : load_judge();
     if (!j) _exit(8);
@@ -214,7 +222,7 @@ static void judge(const char *so, report *out, unsigned seconds) {
   if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS)
     set(&out->r[out->count++], "safety/sandbox", "Compared", CAP_FAIL, "asked the system for something other than memory");
   else if (WIFSIGNALED(st) && out->count)
-    set(r, r->id, r->seal, CAP_FAIL, WTERMSIG(st) == SIGALRM ? "did not finish in %us" : "crashed after touching memory outside its buffers (%us limit)", seconds);
+    set(r, r->id, r->seal, CAP_FAIL, too_long(WTERMSIG(st)) ? "did not finish in %us" : "crashed after touching memory outside its buffers (%us limit)", seconds);
   else if (WIFEXITED(st) && WEXITSTATUS(st))
     out->count = 0, set(&out->r[out->count++], "judge/loads", "Inspected", CAP_FAIL, "could not load the judge or `%s` (code %d)", name, WEXITSTATUS(st));
 }
@@ -234,7 +242,7 @@ static void starve(const char *so, report *out) {
     pid_t p = fork();
     if (p == 0) {
       int null = open("/dev/null", O_WRONLY);
-      dup2(null, 2), prctl(PR_SET_PDEATHSIG, SIGKILL), alarm(5);
+      dup2(null, 2), prctl(PR_SET_PDEATHSIG, SIGKILL), patience(5);
       if (hidden) munmap(hidden, hidden_size);
       sandbox_as(1);
       cap_fn f = load_subject(so, j->symbol);
@@ -548,7 +556,7 @@ static int measure_once(const char *so, double out[2]) {
   double *m = shared(2 * sizeof *m);
   pid_t p = fork();
   if (p == 0) {
-    alarm(60);
+    patience(60);
     const cap_judge *j = load_judge();
     if (!j) _exit(1);
     sandbox();

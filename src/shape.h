@@ -214,7 +214,7 @@ static double time_so(const char *so, double *low, double *high, int rounds) {
     pid_t p = fork();
     if (p == 0) {
       double best = 0, start;
-      alarm(10), sandbox();
+      patience(10), sandbox();
       cap_fn f = load_subject(so, warm->symbol);
       if (!f) _exit(1);
       warm->work(f), start = now_ms();
