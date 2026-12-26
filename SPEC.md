@@ -18,7 +18,7 @@ we intend to show it, and what would count against it.
 
 - A new language or a C dialect. A capsule compiles with plain Clang when the harness is absent.
 - A new model checker, fuzzer or mutation engine. The harness drives existing ones.
-- A guarantee equal to safe Rust. Section 10 lists the gaps.
+- A guarantee equal to safe Rust. Section 11 lists the gaps.
 - Porting working Rust code for its own sake.
 - Judging other languages. C is the focus. Rust and Goose appear only as rivals in section 13.
 
@@ -39,32 +39,29 @@ we intend to show it, and what would count against it.
 
 ```text
 terrain/
-  capsule.h      public contract                    locked
-  reference.c    slow, obvious implementation       locked
-  scenarios.c    reproducible situations            locked
-  criteria.c     properties of this domain          locked
-  budget.toml    limits and records                 locked
-  terrain.c      the challenger, free to change
+  capsule.h       the contract                                               locked
+  judge.c         reference, cases and properties                            locked
+  cases.bin       situations and their answers, in bulk                      locked
+  echo.bin        situations found by the Echo Chamber                       only grows
+  oracle/ask.sh   asks whoever knows the right answer                        locked
+  broken/*.c      wrong versions that must be rejected, each for its reason  locked
+  system.tsv      every system function it calls, and why                    locked
+  decisions.tsv   decisions no test can notice, and why                      locked
+  budget.tsv      records: time, stack, unnoticed defects                    only improves
+  lab/            ideas that compete                                         free
+  terrain.c       the challenger                                             free
 ```
 
-Only the challenger and what it needs ship in the product.
+Only `capsule.h`, `terrain.c` and a judge are required. Only the challenger and what it needs ship in the product.
+What a capsule is built on is read from its `#include "PATH/capsule.h"` lines. A capsule inside the folder of another
+is a private part of it.
 
-A contract, as a sketch (syntax is open):
+`judge.c` includes `<capsule_c/judge.h>` and fills one `cap_judge`: the function, a reference if there is one, the
+checks, the work to time and, for the Echo Chamber, `answer`. `cap_symbol(name)` reaches the other functions of the contract.
 
-```c
-CAPSULE(terrain_density,
-    TARGETS(LINUX_X64, WINDOWS_X64, MACOS_ARM64),
-    BIT_EXACT,
-    NO_SYSTEM,
-    NO_ALLOCATION,
-    STACK_MAX(512))
-
-void terrain_density(double *out COUNT(n), size_t n, int32_t cx, int32_t cz)
-    REQUIRES(n == 425);
-```
-
-`NO_SYSTEM` forbids files, threads, clocks and network. Those live in a few **system capsules**, with one
-implementation per platform behind one contract. Workarounds stay there.
+A **program** cannot be loaded and called, so `judge.sh PROGRAM FOLDER` runs it as a person would and prints
+`+ criterion evidence` or `x criterion evidence`. When the order of threads matters, the judge needs a situation in which the wrong
+order always shows, or the defect passes by luck.
 
 ### Memory
 
@@ -190,12 +187,33 @@ An entry in `decisions.tsv` is a gap in the judge, and closing it is how the har
 `memory/refuses` was the first: a capsule whose contract takes an arena must end the program, and write nothing
 outside, when memory is short. A capsule that takes an arena and has no such case is inconclusive, never a pass.
 
-A change to a judge or to the catalog must be reviewed apart from a change to a challenger. **Nothing enforces this yet.**
+A change to a judge must be reviewed apart from a change to a challenger. `capc repo` enforces it in repositories made of
+capsules. **Nothing enforces it yet for the catalog, nor for Capsule C itself.**
 
 The harness also tries the criteria a capsule did **not** declare and reports those it could decide.
 
 The catalog grows from real failures. A bug found on one system becomes a criterion with its case attached,
 and applies to every capsule.
+
+### A whole repository
+
+Good capsules can still make a bad repository. `capc repo ROOT` judges all of them and what lies between them:
+
+| Id | What it refuses |
+| --- | --- |
+| `repo/known-files` | a file without a role: code belongs to a capsule, a situation is data |
+| `repo/names` | names that are numbers or fillers (`part2`, `utils`) |
+| `repo/judged` | a capsule without a judge |
+| `repo/used` | an exported function that no other capsule uses |
+| `repo/one-direction` | two capsules that depend on each other |
+| `repo/private` | using a part that is private to another capsule |
+| `repo/no-copies` | two functions that differ only in names |
+| `repo/pages` | a page that points to what does not exist |
+| `repo/rules-apart` | with `--commit MESSAGE_FILE`: code and its judge changed together, or a judge or contract changed without a line `Judge: why` |
+
+A changed contract may bring its code and its judge along, because neither could follow alone. Answers are kept by the content
+of everything they depend on, so only what changed is judged again. Failures are never kept. It does not see blocks copied inside
+different functions. A commit hook should judge a copy of the index, not the folder, where other work may be going on.
 
 ## 8. Performance records
 

@@ -1,5 +1,5 @@
 # Criteria the harness learned. A line is added when code could not be judged and now can.
 # criterion	what it asks	learned from	rejects (calibration)	asked of
 memory/refuses	with too little memory the capsule ends the program and writes nothing outside	worldline3 diff: a check nobody could notice, first excused in decisions.tsv	worldline3 capsules/diff/broken/no_room_check.c	every capsule whose contract takes an arena
-echo/answers	the oracle's answers to the echoes kept in echo.bin	worldline3 diff: 6 planted defects that 3500 pairs did not notice	tests/echo.sh	every capsule with an echo.c
+echo/answers	the oracle's answers to the echoes kept in echo.bin	worldline3 diff: 6 planted defects that 3500 pairs did not notice	tests/echo.sh	every capsule whose judge has an `answer`
 safety/undefined-behavior in arenas	under AddressSanitizer, memory of an arena that was not taken is out of bounds	worldline3 diff: a token read past the end of its piece, inside the arena	worldline3 capsules/diff/broken/reads_beside.c	every capsule built on `base`

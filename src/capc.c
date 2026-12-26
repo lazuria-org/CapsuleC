@@ -780,6 +780,8 @@ int main(int argc, char **argv) {
   read_uses(dir), to_memory();
   text(judge_c, "%s/at%s/judge.c", tmp, dir);
   if (!strcmp(argv[1], "build")) {
+    char to[PATH_LEN]; /* the folder it goes to, if there is none yet */
+    if (argc > 3 && strrchr(text(to, "%s", argv[3]), '/')) *strrchr(to, '/') = 0, mkdir(to, 0755);
     edge = 1, code = argc < 4 ? 2 : build_clang(src, argv[3]);
     if (code) line_with(text(log, "%s/clang.log", tmp), "error", tools, sizeof tools), fprintf(stderr, "capc: %s\n", argc < 4 ? "build DIR OUTPUT" : tools);
     clean();
