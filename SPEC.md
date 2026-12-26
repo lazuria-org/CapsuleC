@@ -95,9 +95,16 @@ boundary. The harness checks how they are used, not how they work.
 | **Full** | before a change is accepted: adds sanitizers, proofs, targets, stack and timing | Clang |
 | **Deep** | in the background: mutation and long searches | TinyCC to explore, Clang to confirm |
 
-A capsule is a shared library behind a C interface, so a running program can take a new version without a
-restart. State lives in an arena the host owns. A change of data layout needs a declared migration.
-Build products go to memory, not to the disk, and verdicts are cached by content for every worktree.
+The current `watch` command keeps an observer running across edits. For a linked graph it rebuilds the
+judge snapshot when a dependency, its header or the root evidence changes. This measures edit-to-verdict
+time. A live game still needs a host-owned state arena, an explicit migration for layout changes and a safe
+point to switch code. C scratch builds use RAM. The optional JVM queue keeps classes and answers in a
+separate configurable cache.
+
+CBMC receives the linked translation units. Its cache fingerprints the preprocessed inputs, tool binary
+and loop bound. The default unwind limit is 36. A proof may declare a larger bound with a comment like
+`/* capc-unwind: 66 */` in `prove.c`. Unwinding assertions stay on. A timeout after 240 seconds leaves the
+proof unresolved. Proof claims apply only to the assumptions and properties of the declared model.
 
 ## 4. Verdicts
 
@@ -276,7 +283,10 @@ An invalid build, missing evidence or inconclusive run returns 2. Record the sco
 Then `capc echo DIR --against variant.c` can target a missed behavior. Count that result as a regression test.
 A new independent evaluation needs fresh variants.
 
-The Chamber still works on one capsule at a time. It cannot establish that surviving variants are equivalent.
+The Chamber observes a root capsule and its linked dependencies through one judge. Only the root implementation
+is mutated by a single search. To test another root, start a separate Chamber. A surviving variant is not a
+proof of equivalence. [The storage example](examples/storage/README.md) tracks the first reserved score
+separately from directed follow-up. Compatible JVM oracles can share [a queue](jvm/README.md) across worktrees.
 
 ## 11. Known limits
 

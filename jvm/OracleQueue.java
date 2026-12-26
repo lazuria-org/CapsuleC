@@ -41,6 +41,10 @@ public final class OracleQueue {
     return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
   }
 
+  private String receipt(String question, byte[] answer) throws Exception {
+    return root.getFileName().toString() + question + key(answer);
+  }
+
   private static void publish(Path path, byte[] bytes) throws IOException {
     Path tmp = Files.createTempFile(path.getParent(), ".writing-", ".tmp");
     try {
@@ -54,7 +58,7 @@ public final class OracleQueue {
     if (!Files.exists(file)) return null;
     try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
       byte[] b = read(in, LIMIT);
-      if (b.length == 0 || !(k + key(b)).equals(in.readUTF()) || in.read() != -1)
+      if (b.length == 0 || !receipt(k, b).equals(in.readUTF()) || in.read() != -1)
         throw new IOException("damaged receipt " + k);
       return b;
     }
@@ -134,7 +138,7 @@ public final class OracleQueue {
         var bytes = new ByteArrayOutputStream();
         var data = new DataOutputStream(bytes);
         write(data, b);
-        data.writeUTF(j.key + key(b));
+        data.writeUTF(receipt(j.key, b));
         publish(results.resolve(j.key), bytes.toByteArray());
         Files.deleteIfExists(j.path);
       }
@@ -175,7 +179,9 @@ public final class OracleQueue {
           case "suspect" -> 0; case "novel" -> 1; case "sample" -> 2;
           default -> throw new IllegalArgumentException("priority must be suspect, novel or sample");
         };
-        System.out.println(root.getFileName() + "/" + submit(Files.readAllBytes(Path.of(a[3])), p));
+        try (InputStream f = Files.newInputStream(Path.of(a[3]))) {
+          System.out.println(root.getFileName() + "/" + submit(f.readNBytes(65537), p));
+        }
       }
       case "get" -> {
         if (!a[3].matches(root.getFileName() + "/[0-9a-f]{64}")) throw new IOException("wrong oracle or ticket");

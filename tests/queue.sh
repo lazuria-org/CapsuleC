@@ -39,6 +39,12 @@ touch "$W/pause"
 ./capc queue "$W/one" worker 0 >"$W/killed" & worker=$!
 for i in {1..200}; do test ! -e "$W/entered" || break; sleep .025; done
 test -s "$W/entered"
+python3 - "$(cat "$W/entered")" <<'PY'
+from pathlib import Path
+import sys
+if not Path(sys.argv[1]).read_bytes().startswith(b'\x04\0\0\0rare'):
+    raise SystemExit("suspect question did not receive priority")
+PY
 kill -KILL "$worker"; wait "$worker" 2>/dev/null || :
 if queue get "$a" >/dev/null 2>&1; then exit 1; fi
 rm "$W/pause"
@@ -54,3 +60,7 @@ new=$(./capc queue "$W/two" submit "$W/a")
 test "$new" != "$a"
 if ./capc queue "$W/two" get "$a" >/dev/null 2>&1; then exit 1; fi
 echo '+ cache shared by equivalent checkouts and invalidated on source changes'
+printf junk >> "$CAPC_JVM_CACHE/$(dirname "$a")/results/$(basename "$a")"
+if queue get "$a" >"$W/damaged" 2>/dev/null; then exit 1; fi
+test ! -s "$W/damaged"
+echo '+ a damaged receipt cannot answer a question'

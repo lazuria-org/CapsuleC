@@ -418,31 +418,45 @@ static void check_proof(const char *src, result *r) {
   if (access(bin, X_OK) || access(prove, R_OK)) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no CBMC or no prove.c"); return; }
   text(e, "%s/usr/lib/x86_64-linux-gnu:%s/usr/lib", tools, tools);
   /* The book of proofs: one line per proof, by the content of everything it read, for every worktree. */
-  char *real = realpath(dir, NULL), inc[PATH_LEN], book[PATH_LEN], header[PATH_LEN], one[PATH_LEN], key[80] = "", kept[300] = "";
-  text(inc, "%s/capsule_c/prove.h", include_harness + 2), text(header, "%s/capsule.h", dir), text(one, "%s/one.c", tmp);
+  char *real = realpath(dir, NULL), inc[PATH_LEN], book[PATH_LEN], one[PATH_LEN], key[80] = "", kept[300] = "";
+  text(inc, "%s/capsule_c/prove.h", include_harness + 2), text(one, "%s/one.c", tmp);
   char *from = realpath(src, NULL);
   FILE *o = fopen(one, "w");
   if (!o || !real || !from) { set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "no room for the proof"); return; }
   fprintf(o, "#include \"%s\"\n#include \"%s\"\n#include \"%s/prove.c\"\n", inc, from, real), fclose(o), free(real), free(from);
-  RUN(log, 10, "sh", "-c", "cat \"$@\" | sha256sum", "sh", prove, header, inc, (char *)src, bin);
+  /* Use the same include directories and translation units for the key and the proof.
+   * -P leaves checkout paths out of preprocessor line markers. */
+  char unwind[16] = "36", arg[96];
+  line_with(prove, "capc-unwind:", arg, sizeof arg);
+  if (*arg && (sscanf(arg, "/* capc-unwind: %15[0-9]", unwind) != 1 || !strtoul(unwind, NULL, 10))) {
+    set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "invalid unwind limit in prove.c");
+    return;
+  }
+  int key_error = BUILD(log, 15, "bash", "-ec", "set -o pipefail; bin=$1; limit=$2; shift 2; "
+                        "{ printf 'cbmc-v2 %s\\n' \"$limit\"; sha256sum < \"$bin\"; gcc -E -P \"$@\"; } | sha256sum",
+                        "proof", bin, unwind, one);
   line_with(log, " ", key, sizeof key);
   key[strcspn(key, " ")] = 0;
+  if (key_error || strlen(key) != 64 || strspn(key, "0123456789abcdef") != 64) {
+    set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, "could not fingerprint the proof inputs");
+    return;
+  }
   text(book, "%s/.cache/capsule-c/proofs/%s", getenv("HOME"), key);
   line_with(book, "failed (", kept, sizeof kept);
-  if (*kept) { set(r, "safety/bounds", "Proved", CAP_PASS, "any input, loops fully unwound: %s (from the book)", kept); return; }
+  if (*kept) { set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s (from the book)", kept); return; }
   setenv("LD_LIBRARY_PATH", e, 1);
-  int c = RUN(log, 90, bin, one, "--unwind", "36", "--unwinding-assertions", "--bounds-check", "--pointer-check",
+  int c = BUILD(log, 240, bin, one, "--unwind", unwind, "--unwinding-assertions", "--bounds-check", "--pointer-check",
               "--undefined-shift-check", "--signed-overflow-check", "--object-bits", "16", "--slice-formula", "--drop-unused-functions");
   line_with(log, c == 10 ? ": FAILURE" : " failed (", e, sizeof e);
   if (c == 0) {
-    set(r, "safety/bounds", "Proved", CAP_PASS, "any input, loops fully unwound: %s", e);
+    set(r, "safety/bounds", "Proved", CAP_PASS, "declared model, loops fully unwound: %s", e);
     char part[PATH_LEN]; /* only a proof is kept, never a failure; whole or not at all */
     text(part, "%s/.cache/capsule-c/proofs", getenv("HOME")), mkdir(part, 0700), text(part, "%s.%d", book, (int)getpid());
     FILE *f = *key ? fopen(part, "w") : NULL;
     if (f) fprintf(f, "%s\n", e), fclose(f), rename(part, book);
   }
   else if (c == 10) set(r, "safety/bounds", "Proved", CAP_FAIL, "%s", e);
-  else set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, c == -SIGALRM ? "no answer in 90 s" : "CBMC stopped (code %d)", c);
+  else set(r, "safety/bounds", "Proved", CAP_UNRESOLVED, c == -SIGALRM ? "no answer in 240 s" : "CBMC stopped (code %d)", c);
 }
 
 static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
@@ -763,6 +777,43 @@ static int record(const char *src) {
 #include "shape.h"
 #include "repo.h"
 
+/* Linked capsules need a fresh compiler snapshot when a dependency changes.
+ * Keep the observer alive even if the edited header no longer compiles. */
+static void watch_graph(int json) {
+  static char paths[2 * MAX_USES + 6][PATH_LEN];
+  static struct stat revisions[2 * MAX_USES + 6];
+  int count = 0;
+  for (;;) {
+    int changed = !count;
+    for (int i = 0; i < count && !changed; i++) {
+      struct stat s;
+      if (stat(paths[i], &s)) s = (struct stat){0};
+      changed = !same_revision(&s, &revisions[i]);
+    }
+    if (changed) {
+      count = use_count = 0;
+      read_uses(dir);
+      for (int k = -1; k < use_count; k++) {
+        const char *at = k < 0 ? dir : uses[k];
+        text(paths[count++], "%s/%s.c", at, strrchr(at, '/') + 1);
+        text(paths[count++], "%s/capsule.h", at);
+      }
+      text(paths[count++], "%s/judge.c", dir), text(paths[count++], "%s/judge.sh", dir);
+      for (int k = 0; k < 2; k++) text(paths[count++], "%s/%s", dir, KEPT_IN[k]);
+      for (int i = 0; i < count; i++) if (stat(paths[i], &revisions[i])) revisions[i] = (struct stat){0};
+      pid_t p = fork();
+      if (!p) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        execl("/proc/self/exe", "capc", "fast", dir, json ? "--json" : NULL, (char *)NULL);
+        _exit(127);
+      }
+      if (p < 0) { perror("capc watch"); return; }
+      while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    usleep(20000);
+  }
+}
+
 int main(int argc, char **argv) {
   char src[PATH_LEN], judge_c[PATH_LEN], log[PATH_LEN];
   int json = argc > 3 && !strcmp(argv[3], "--json"), code = 2;
@@ -788,7 +839,9 @@ int main(int argc, char **argv) {
     else fprintf(stderr, "capc repo DIR [--release | --commit MESSAGE_FILE]\n");
     clean(); return code; }
   text(src, "%s/%s.c", dir, name), text(judge_c, "%s/judge.c", dir), text(judge_so, "%s/judge.so", tmp), text(log, "%s/judge.log", tmp);
-  read_uses(dir), to_memory();
+  read_uses(dir);
+  if (use_count && !strcmp(argv[1], "watch")) { watch_graph(json); clean(); return 2; }
+  to_memory();
   text(judge_c, "%s/at%s/judge.c", tmp, dir);
   if (!strcmp(argv[1], "build")) {
     char to[PATH_LEN]; /* the folder it goes to, if there is none yet */

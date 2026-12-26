@@ -36,4 +36,24 @@ apply to Lab ideas. Run `bash tests/echo.sh` and `bash tests/echo_evidence.sh` t
 A capsule declares dependencies by including their `capsule.h` files. `catalog.tsv` holds the criteria learned from
 code that could not be judged. The first timing on a CPU has no record to compare with: run `record` once.
 
-Tests of the harness itself: `for t in tests/*.sh; do bash $t; done`.
+## Check the harness
+
+Run `./capc self` on Linux x64 with the C tools above, GCC, Git, Python 3 and a JDK 21 at `JAVA_HOME`.
+This checks the harness layout, compiles with both C front ends, runs the suites and calibrates the face-mask judge.
+No game files are needed. `./capc bench` measures the **committed** runner in a temporary clone with ten worktrees.
+It reports the first verdict with an empty runner cache, 50 edits, TinyCC time, and the change in allocated
+checkout bytes. It does not measure physical SSD writes or game hot swapping.
+
+`./capc repo ROOT` permits an explicitly incomplete local result for missing platform, proof and budget evidence.
+An unanswered Echo blocks the local check. `./capc repo ROOT --release` exits 2 on any remaining unknown, or 1
+for a violation. The command never publishes anything.
+
+## Moments and the JVM queue
+
+A Moment is a named file of raw input bytes, up to 64 KiB. Its capsule defines the encoding.
+`./capc moment DIR FILE...` runs the linked C implementation and asks the direct oracle for each answer.
+Use `--save NEW_FILE` before the input names to build a new evidence file for review. Existing files cannot be
+overwritten. See [the storage experiment](examples/storage/README.md) for the three roles and the measured results.
+
+For trusted, repeatable Java adapters that reset state between requests, use [the queue](jvm/README.md).
+Each worker retains one JVM. Whole game sessions still run separately in Worldline.
