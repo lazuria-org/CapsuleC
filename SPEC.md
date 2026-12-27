@@ -161,6 +161,20 @@ terrain into eight chunks and joining their faces must give the same faces as pr
 Portability has three levels: it builds, it generates the expected code, it gives the same result. The
 third counts only when it ran on that target. A target nobody ran is `unresolved`.
 
+A project can supply a reviewed `targets.tsv` in its root. For each of `linux-x64`, `linux-arm64`,
+`windows-x64`, `macos-x64` and `macos-arm64`, one tab-separated row gives the target, mode,
+source digest, executable-set digest and output digest. Mode `link` has a dash in the last column.
+`emulated` can expose a difference. Only five matching `native` outputs satisfy the execution check.
+The result covers the named workload. These local records depend on review of the collection procedure
+and provenance of the machine. They carry no remote attestation.
+
+The suite under `capsules/*/oracle/targets/` must exercise every member. The source digest uses SHA-256
+over the ordered output of `sha256sum` from `capsules/` in the C locale. For each member it covers
+`NAME/NAME.c`, `NAME/capsule.h` and any `NAME/platform.h`, followed by the suite's C files and then
+its shell scripts. This format is for projects whose production inputs fit that list. Change the schema
+before adding other inputs. A stale, malformed or incomplete set cannot approve a release. Test variants
+and calibration cases never inherit these receipts.
+
 ## 7. First criteria
 
 | Id | Seal | Broken example it must reject |
@@ -240,6 +254,13 @@ different functions. A commit hook should judge a copy of the index, not the fol
 The timing check and the record command each run three fresh processes. Each reports the median of
 41 rounds. Use the middle result by candidate time and its paired reference. An incomplete run leaves
 the measurement inconclusive. This cost stays outside the fast edit loop.
+
+For standalone programs, `oracle/work.sh prepare` writes one argument per line to `argv` and any shared
+inputs. Each round gets a new `run-N` directory. Startup, child processes, I/O and exit are timed.
+The fixture's `verify` phase checks all 41 `run-N/result` files outside the clock. A nonzero exit,
+missing measurement or failed verification leaves the timing unresolved. The record includes the CPU,
+the protocol and the fixture digest. `capc record DIR --time-only` updates only an improved or missing
+time after a successful fast check. The repository reruns timings even when other checks are cached.
 
 - A record becomes the new limit. The allowed margin counts from the record, not from the last version, so small losses cannot add up.
 - More instructions are accepted when measured time improves clearly. Fewer instructions is not the goal.

@@ -438,10 +438,16 @@ static void check_static(const char *src, result *r) {
   else set(r, "safety/static", "Inspected", CAP_PASS, "nothing found by strict warnings and two static analyzers");
 }
 
+#include "targets.h"
+static target_summary targets;
 static void check_targets(const char *src, result *r) {
   static const char *const T[] = {"x86_64-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-linux-gnu", "x86_64-apple-macos11", "arm64-apple-macos11"};
   char log[PATH_LEN], t[80], e[300], header[PATH_LEN];
   const int asks = !access(text(log, "%s/system.tsv", dir), R_OK);
+  if (asks && targets.linked == 5) {
+    set(r, "portability/builds", "Inspected", CAP_PASS, "5 linked targets, including system adapters");
+    return;
+  }
   text(log, "%s/target.log", tmp), text(header, "%s/string.h", tmp);
   /* the other systems' headers are not here: these functions are the same, and exist, in all of them */
   FILE *f = fopen(header, "w");
@@ -457,7 +463,7 @@ static void check_targets(const char *src, result *r) {
     snprintf(t, sizeof t, "--target=%s", T[i]);
     if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, include_own, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
       line_with(log, "error", e, sizeof e);
-      if (asks) set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "it talks to the system, and only Linux has a version so far");
+      if (asks) set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "no current link evidence for all system adapters");
       else set(r, "portability/builds", "Inspected", CAP_FAIL, "%s: %s", T[i], strstr(e, "error") ? strstr(e, "error") : e);
       return;
     }
@@ -601,6 +607,8 @@ static void measure(const char *so, double out[2]) {
   memcpy(out, runs[1], sizeof runs[1]);
 }
 
+#include "program_time.h"
+
 static double record_of(const char *model) {
   char path[PATH_LEN], l[400], m[200];
   double v = 0, best = 0;
@@ -652,15 +660,15 @@ static void check_time(const char *so, report *all) {
   result *r = &all->r[all->count++];
   cpu(model, sizeof model);
   const cap_judge *j = edge ? NULL : load_judge();
-  if (!j || !j->work) { set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "the judge gives nothing to time"); return; }
+  if (edge ? !workload_id(model) : (!j || !j->work)) { set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "the judge gives nothing to time"); return; }
   double since = now_ms(), others = worked();
-  measure(so, t);
+  if (edge) measure_program(so, t); else measure(so, t);
   since = (now_ms() - since) / 1e3, others = (worked() - others) / since - 1; /* one CPU was ours */
   const double best = record_of(model);
   if (t[0] <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "could not complete three timing runs");
   else if (best <= 0) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns; no record for this CPU", t[0]);
   else if (t[0] > best * 1.10 && others >= 1) set(r, "efficiency/record", "Measured", CAP_UNRESOLVED, "%.0f ns, record %.0f ns, but %.0f other CPUs were at work: measure again on a quiet machine", t[0], best, others);
-  else set(r, "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
+  else set(r, "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, edge ? "%.0f ns, record %.0f ns, complete process" : t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
 }
 
 /* `proof` off: the slow proof is left out, and says so nowhere, so only calibration may ask for that. */
@@ -668,6 +676,7 @@ static int full(const char *src, report *all, int timing, int proof) {
   void (*const task[])(const char *, result *) = {check_symbols, check_sanitizers, check_uninitialized, check_static, check_targets, check_stack, check_proof};
   report *side = shared(sizeof *side);
   char so[PATH_LEN];
+  targets = read_targets(src);
   pid_t p[7];
   const int tasks = proof ? 7 : 6;
   for (int i = 0; i < tasks; i++) if ((p[i] = fork()) == 0) { task[i](src, &side->r[i]); _exit(0); }
@@ -676,7 +685,7 @@ static int full(const char *src, report *all, int timing, int proof) {
   else if (edge) judge_edge(so, all);
   else judge(so, all, 20), starve(so, all), echoes(so, all);
   for (int i = 0; i < tasks; i++) waitpid(p[i], NULL, 0), all->r[all->count++] = side->r[i];
-  set(&all->r[all->count++], "portability/same-result", "Compared", CAP_UNRESOLVED, "ran on Linux x64 only; Windows, macOS and ARM never ran it");
+  same_result(targets, &all->r[all->count++]);
   if (timing) check_time(so, all);
   munmap(side, sizeof *side);
   for (int i = 0; i < all->count; i++) if (all->r[i].verdict == CAP_FAIL) return 1;
@@ -860,7 +869,7 @@ static int mutate(const char *src) {
 }
 
 /* Keeps what is better than the records. A worse number is never written: that takes a person and a reason. */
-static int record(const char *src) {
+static int record(const char *src, int timing_only) {
   static char s[1 << 18];
   static mutant m[4096];
   char so[PATH_LEN], model[200], *survived;
@@ -869,7 +878,16 @@ static int record(const char *src) {
   if (fast(src, "fast", r)) { printf("%s: not accepted, nothing to record\n", name); return 1; }
   cpu(model, sizeof model);
   const cap_judge *j = edge ? NULL : load_judge();
-  if (j && j->work && !build_clang(src, text(so, "%s/full.so", tmp))) measure(so, t);
+  if ((edge ? workload_id(model) : j && j->work) && !build_clang(src, text(so, "%s/full.so", tmp))) {
+    if (edge) measure_program(so, t); else measure(so, t);
+  }
+  if (timing_only) {
+    if (t[0] <= 0) { fprintf(stderr, "no complete measurement\n"); return 2; }
+    double best = record_of(model);
+    if (best <= 0 || t[0] < best) put_budget("ns", t[0], model);
+    printf("%s: %.0f ns, protected record %.0f ns\n", name, t[0], record_of(model));
+    return record_of(model) > 0 ? 0 : 2;
+  }
   check_stack(src, &r->r[0]);
   const int n = plant(src, s, sizeof s, m, 4096, 1, &survived);
   for (int i = 0; i < n; i++) alive += survived[i];
@@ -1011,7 +1029,7 @@ int main(int argc, char **argv) {
     if (seconds < 1) { fprintf(stderr, "capc: positive seconds required\n"); clean(); return 2; }
     code = audit ? audit_oracle(proposal) : echo(src, seconds, seed, against);
   }
-  else if (!strcmp(argv[1], "record")) code = record(src);
+  else if (!strcmp(argv[1], "record")) code = argc == 3 ? record(src, 0) : argc == 4 && !strcmp(argv[3], "--time-only") ? record(src, 1) : 2;
   else if (!strcmp(argv[1], "time")) {
     char so[PATH_LEN];
     if (build_clang(src, text(so, "%s/full.so", tmp))) set(&r->r[r->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang"); else check_time(so, r);

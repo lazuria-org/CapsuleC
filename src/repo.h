@@ -58,8 +58,8 @@ static int guide_file(const char *path) {
 
 /* Every file has a role. There is no place for loose code, so a scenario can only be data. */
 static void known_files(void) {
-  static const char *const ROOT[] = {"README.md", "DESIGN.md", "AGENTS.md", "CLAUDE.md", "LICENSE", ".gitignore", ".gitattributes", "capc", ".githooks/commit-msg", NULL};
-  static const char *const PART[] = {"capsule.h", "judge.c", "judge.sh", "cases.bin", "echo.bin", "budget.tsv", "decisions.tsv", "system.tsv", "prove.c", NULL};
+  static const char *const ROOT[] = {"targets.tsv", "README.md", "DESIGN.md", "AGENTS.md", "CLAUDE.md", "LICENSE", ".gitignore", ".gitattributes", "capc", ".githooks/commit-msg", NULL};
+  static const char *const PART[] = {"capsule.h", "platform.h", "judge.c", "judge.sh", "cases.bin", "echo.bin", "budget.tsv", "decisions.tsv", "system.tsv", "prove.c", NULL};
   for (int i = 0; i < file_count; i++) {
     const char *f = files[i], *end = strrchr(f, '.');
     const member *m = owner(f);
@@ -215,9 +215,11 @@ static void rules_apart(const char *message) {
   for (const char *l = said; l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) if (!strncmp(l, "Judge: ", 7) && strcspn(l + 7, "\n") >= 20) why = 1;
   if (RUN(text(log, "%s/staged", tmp), 20, "git", "-C", root, "diff", "--cached", "--name-only")) { fault("repo/rules-apart", "git does not answer"); return; }
   slurp(log, list, sizeof list);
+  const int receipt_change = !strncmp(list, "targets.tsv\n", 12) || strstr(list, "\ntargets.tsv\n");
+  needed |= receipt_change;
   for (int i = 0; i < member_count; i++) {
     const size_t n = strlen(members[i].at);
-    int judged = 0, judges = 0, contract = 0;
+    int judged = 0, judges = receipt_change, contract = 0;
     snprintf(spec, sizeof spec, "HEAD:%s/capsule.h", members[i].at);
     if (RUN(text(log, "%s/known", tmp), 10, "git", "-C", root, "cat-file", "-e", spec)) continue; /* a new capsule */
     char *copy = strdup(list);
@@ -225,7 +227,7 @@ static void rules_apart(const char *message) {
       if (owner(f) != &members[i]) continue;
       const char *part = f + n + 1;
       if (!strcmp(part, "capsule.h")) contract = 1;
-      else if (!strncmp(part, members[i].name, strlen(members[i].name)) || !strncmp(part, "lab/", 4)) judged = 1;
+      else if (!strcmp(part, "platform.h") || !strncmp(part, members[i].name, strlen(members[i].name)) || !strncmp(part, "lab/", 4)) judged = 1;
       else if (strcmp(part, "budget.tsv")) judges = 1;
       else { /* a record that got worse is a change of rule */
         static char before[1 << 14];
@@ -249,7 +251,7 @@ static void rules_apart(const char *message) {
  * read: the runner, the compilers, the capsule and what it is built on. A failure is never kept. */
 /* What is missing in a folder stays missing until the folder changes. Anything else without an answer is tried again. */
 static int lasting(const char *command, const char *said) {
-  static const char *const MISSING[] = {"no prove.c", "Windows, macOS and ARM never ran it", "only Linux has a version so far", "no record in budget.tsv"};
+  static const char *const MISSING[] = {"no prove.c", "missing native evidence", "no current link evidence", "stale or malformed receipts", "no record in budget.tsv"};
   if (!strcmp(command, "mutate")) return strstr(said, "mutation: ") != NULL;
   for (const char *l = said; l && *l; l = strchr(l, '\n'), l += l != NULL) {
     if (strncmp(l, "  ? ", 4)) continue;
@@ -271,13 +273,14 @@ static int lane(const member *m, const char *command, const char *key, FILE *to)
   char open_book[PATH_LEN + 8];
   text(open_book, "%s-open", book);
   int code = 0;
-  if (slurp(open_book, said, sizeof said)) code = 2;
-  else if (!slurp(book, said, sizeof said)) {
+  const int fresh = !strcmp(command, "time");
+  if (!fresh && slurp(open_book, said, sizeof said)) code = 2;
+  else if (fresh || !slurp(book, said, sizeof said)) {
     text(log, "%s/%s", tmp, command), text(where, "%s/%s", root, m->at);
     code = RUN(log, 600, "/proc/self/exe", (char *)command, where, "--untimed");
     slurp(log, said, sizeof said);
     const int open = code == 2 && lasting(command, said);
-    if ((!code || open) && *said) {
+    if (!fresh && (!code || open) && *said) {
       FILE *f = fopen(text(part, "%s.%d", book, (int)getpid()), "w");
       if (f) {
         int written = fputs(said, f) >= 0;
@@ -310,6 +313,9 @@ static int lane(const member *m, const char *command, const char *key, FILE *to)
 static int lanes(int *incomplete) {
   int failed = 0;
   char list[PATH_LEN], key[MAX_CAPSULES][80];
+  char source[65], receipts[65];
+  int cohort = target_keys(root, source, receipts);
+  if (cohort < 0) { fault("repo/receipts", "cannot fingerprint the target suite"); return 1; }
   char *judged = shared(MAX_CAPSULES), self_[PATH_LEN];
   const ssize_t size = readlink("/proc/self/exe", self_, sizeof self_ - 1);
   self_[size > 0 ? size : 0] = 0;
@@ -336,7 +342,10 @@ static int lanes(int *incomplete) {
     if (!to) _exit(1);
     judged[i] = 1;
     static const char *const LANE[] = {"check", "shape", "mutate", "calibrate"};
-    for (int k = 0; k < 4; k++) if (k < 3 || exists(members[i].at, "broken")) judged[i] = (char)(judged[i] & !lane(&members[i], LANE[k], key[i], to));
+    char check_id[220];
+    if (cohort) snprintf(check_id, sizeof check_id, "%s-%s-%s", key[i], source, receipts);
+    for (int k = 0; k < 4; k++) if (k < 3 || exists(members[i].at, "broken"))
+      judged[i] = (char)(judged[i] & !lane(&members[i], LANE[k], !k && cohort ? check_id : key[i], to));
     fclose(to), clean(), _exit(0);
   }
   while (wait(NULL) > 0) {}

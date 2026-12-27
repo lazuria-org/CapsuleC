@@ -39,3 +39,25 @@ END2
 mkdir "$W/shows"; echo '/* shows: twice 21 */' > "$W/shows/capsule.h"
 printf '#include "../doubles/capsule.h"\n#include <stdio.h>\nint main(void) { return printf("%%d", doubles(21)) != 2; }\n' > "$W/shows/shows.c"
 ./capc build "$W/shows" "$W/built" && [ "$("$W/built")" = 42 ] && ! nm "$W/built" | grep -q halves && echo '+ what only a judge uses never ships'
+
+# Complete program timings require a reviewed workload, a successful exit
+# and validation of all results. A new workload needs a new baseline.
+mkdir -p "$W/shows/oracle"
+echo 'echo "+ says/number"' >"$W/shows/judge.sh"
+cat >"$W/shows/oracle/work.sh" <<'END'
+set -eu
+if [ "$1" = prepare ]; then echo input >argv; exit 0; fi
+for i in {0..40}; do test "$(cat run-$i/result)" = 42; done
+END
+code=0; ./capc time "$W/shows" >"$W/log" || code=$?
+test "$code" = 2 && grep -q 'no record for this CPU' "$W/log" || exit 1
+./capc record "$W/shows" --time-only
+grep -q exec-v1 "$W/shows/budget.tsv"
+echo '# second scenario' >>"$W/shows/oracle/work.sh"
+code=0; ./capc time "$W/shows" >"$W/log" || code=$?
+test "$code" = 2 && grep -q 'no record for this CPU' "$W/log" || exit 1
+echo 'exit 1' >>"$W/shows/oracle/work.sh"
+code=0; ./capc record "$W/shows" --time-only >"$W/log" 2>&1 || code=$?
+test "$code" = 2
+test "$(wc -l <"$W/shows/budget.tsv")" = 1
+echo '+ complete programs use verified workloads, and a changed fixture cannot borrow a record'

@@ -18,7 +18,26 @@ ok "nothing escaped" '! ls /dev/shm/capsule-escape 2>/dev/null'
 ok "every idea is judged while workers are killed" 'grep -q "160 of 160 ideas pass" "$W/chaos" && grep -q "lost and replaced" "$W/chaos"'
 mkdir "$W/live"
 ./capc lab $D --from "$W/live" --live --judge-only > "$W/log" 2>&1 & p=$!
-sleep 1; cp $D/face_masks.c "$W/live/a.c"; sleep .4; sed 's|\.\./capsule.h|capsule.h|' $D/broken/last_column.c > "$W/live/a.c"; sleep .4; cp $D/face_masks.c "$W/live/a.c"; sleep .4
+# A loaded host may still be compiling the runner when the first edit arrives.
+# Wait for readiness and each verdict before publishing the next complete file.
+wait_for_log() {
+  for i in {1..400}; do
+    if [ "$(grep -Fc "$1" "$W/log")" = "$2" ]; then return 0; fi
+    kill -0 "$p" 2>/dev/null || return 1
+    sleep .05
+  done
+  return 1
+}
+live_sequence() {
+  wait_for_log 'lab: 0 ideas' 1 || return 1
+  cp "$D/face_masks.c" "$W/new" && mv "$W/new" "$W/live/a.c" || return 1
+  wait_for_log '+ a.c' 1 || return 1
+  sed 's|\.\./capsule.h|capsule.h|' "$D/broken/last_column.c" >"$W/new" && mv "$W/new" "$W/live/a.c" || return 1
+  wait_for_log 'x a.c' 1 || return 1
+  cp "$D/face_masks.c" "$W/new" && mv "$W/new" "$W/live/a.c" || return 1
+  wait_for_log '+ a.c' 2
+}
+live_sequence || bad=1
 kill -TERM $p; wait $p 2>/dev/null; cat "$W/log"
 ok "a new version enters without a restart, right, wrong, right" '[ "$(grep -c "+ a.c" "$W/log")" = 2 ] && [ "$(grep -c "x a.c" "$W/log")" = 1 ]'
 ok "no temporary files stay" '! compgen -G "/dev/shm/capc-$first-*" && ! compgen -G "/dev/shm/capc-$second-*" && ! compgen -G "/dev/shm/capc-$p-*"'
