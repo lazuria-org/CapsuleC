@@ -39,12 +39,8 @@ touch "$W/pause"
 ./capc queue "$W/one" worker 0 >"$W/killed" & worker=$!
 for i in {1..200}; do test ! -e "$W/entered" || break; sleep .025; done
 test -s "$W/entered"
-python3 - "$(cat "$W/entered")" <<'PY'
-from pathlib import Path
-import sys
-if not Path(sys.argv[1]).read_bytes().startswith(b'\x04\0\0\0rare'):
-    raise SystemExit("suspect question did not receive priority")
-PY
+printf '\004\0\0\0rare' >"$W/prefix"
+cmp -n8 "$W/prefix" "$(cat "$W/entered")" || { echo 'suspect question did not receive priority'; exit 1; }
 kill -KILL "$worker"; wait "$worker" 2>/dev/null || :
 if queue get "$a" >/dev/null 2>&1; then exit 1; fi
 rm "$W/pause"
@@ -64,3 +60,6 @@ printf junk >> "$CAPC_JVM_CACHE/$(dirname "$a")/results/$(basename "$a")"
 if queue get "$a" >"$W/damaged" 2>/dev/null; then exit 1; fi
 test ! -s "$W/damaged"
 echo '+ a damaged receipt cannot answer a question'
+printf junk >> "$CAPC_JVM_CACHE/$(dirname "$a")/classes/Answer.class"
+if queue identity >/dev/null 2>&1; then exit 1; fi
+echo '+ a damaged oracle class cannot identify a new answer'

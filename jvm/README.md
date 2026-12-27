@@ -40,3 +40,30 @@ See [ChestOracle.java](../examples/storage/capsules/transfer/oracle/ChestOracle.
 
 The adapter must create fresh per-scenario state and avoid mutable process globals. Bytecode reuse alone does
 not establish equivalence to a complete game session. The C runtime and offline evidence replay need no JVM.
+
+## Parallel searches
+
+On Linux with Clang and libcrypto.so.3 installed, use a fresh output directory
+outside the source graph. The command accepts a capsule path, an output path,
+1 to 8 lanes and 1 to 86400 seconds of exploration per lane.
+
+    ./capc chambers "$D" /dev/shm/independent-01 2 2
+
+Each lane gets its own copy of the capsule's parent tree, seed and log.
+The C coordinator starts one queue worker per lane and waits for every
+search and its direct audit. A shared queue lets workers lease pending
+batches regardless of which lane requested them. Inspect proposed echoes
+in the lane directories before deciding what to keep. The source graph
+stays unchanged. A search time budget excludes setup, mutation and audit.
+
+The [native queue](../src/queue.c) owns tickets, priority, leases, framing,
+receipt validation and publication. The [host](OracleHost.java) loads the
+adapter once per worker. A batch that stops answering for 90 seconds
+terminates the worker and releases its leases. Use isolated processes for
+stateful oracles. A warm JVM is appropriate only when each request resets
+all relevant state. The v2 namespace separates this host from older caches.
+The launcher checks the class manifest before use. A cold request can
+invoke javac, while warm submit and get operations need no JVM process.
+
+Run `bash tests/queue.sh` from the repository root for contention, interruption,
+source invalidation, corrupt answer and damaged bytecode controls.

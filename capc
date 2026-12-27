@@ -4,6 +4,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 export CAPC_HOME="$here"
 case ${1:-} in
+  chambers) [ "$#" = 5 ] || { echo "usage: capc chambers CAPSULE NEW_OUTPUT JOBS SECONDS" >&2; exit 2; }; exec bash "$here/jvm/adapter" "$2" chambers "$2" "$3" "$4" "$5" ;;
   queue) shift; exec bash "$here/jvm/adapter" "$@" ;;
   self) shift; exec bash "$here/tests/self.sh" "$@" ;;
   bench) shift; exec python3 "$here/tests/worktrees.py" "$@" ;;

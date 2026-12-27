@@ -11,12 +11,13 @@ root=$(realpath "$root")
 classpath= sourcepath= deps=()
 source "$dir/oracle/java.sh"
 adapter=$dir/oracle/$main.java
-key=$({
-  printf 'bridge-v1\n%s\n' "$name"
-  for f in "$0" "$here/OracleQueue.java" "$adapter" "$dir/oracle/java.sh" "$JAVA_HOME/release" "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/java"; do sha256sum < "$f"; done
+inputs() {
+  printf 'bridge-v2\n%s\n' "$name"
+  for f in "$0" "$here/OracleHost.java" "$here/../src/queue.c" "$here/../src/chambers.h" "$adapter" "$dir/oracle/java.sh" "$JAVA_HOME/release" "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/java"; do sha256sum < "$f"; done
   if [ -n "$classpath" ]; then sha256sum < "$classpath"; fi
   for path in "${deps[@]}"; do (cd "$path"; find . -type f -name '*.java' -print0 | LC_ALL=C sort -z | xargs -0r sha256sum); done
-} | sha256sum | cut -d' ' -f1)
+}
+key=$(inputs | sha256sum | cut -d' ' -f1)
 base=$root/$key
 if [ ! -r "$base/identity" ]; then
   (
@@ -27,10 +28,30 @@ if [ ! -r "$base/identity" ]; then
     mkdir "$stage"/{bridge,classes,pending,results}
     "$JAVA_HOME/bin/javac" -nowarn -proc:none -d "$stage/classes" -cp "${classpath:-$stage/classes}" \
       -sourcepath "${sourcepath:-$stage/classes}" "$adapter"
-    "$JAVA_HOME/bin/javac" -proc:none -d "$stage/bridge" "$here/OracleQueue.java"
+    "$JAVA_HOME/bin/javac" -proc:none -d "$stage/bridge" "$here/OracleHost.java"
     code=$(cd "$stage/classes"; find . -name '*.class' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-32)
     printf '%s, classes sha256 %s\n' "$name" "$code" > "$stage/identity"
+    [[ $(inputs | sha256sum | cut -d' ' -f1) == "$key" ]] || { echo 'oracle sources changed while compiling' >&2; exit 2; }
+    (cd "$stage"; find bridge classes -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; sha256sum identity) >"$stage/classes.sha256"
     mv -T "$stage" "$base"
   ) 9>"$base.lock"
 fi
-exec "$JAVA_HOME/bin/java" -Xmx256m "-Djava.io.tmpdir=${CAPC_JVM_TMP:-/dev/shm}" -cp "$base/bridge:$base/classes${classpath:+:$classpath}" OracleQueue "$base" "$main" "$@"
+(cd "$base"; sha256sum --status -c classes.sha256) || { echo 'damaged oracle bytecode or identity' >&2; exit 2; }
+# Submitters and readers do not start a JVM. Only a worker or direct audit does.
+binroot=${CAPC_BIN_DIR:-/dev/shm}/capc-queue-$(id -u)
+mkdir -p -m 700 "$binroot"
+[[ ! -L $binroot && $(stat -c %u:%a "$binroot") == "$(id -u):700" ]] || exit 2
+binary=$binroot/$(cat "$here/../src/queue.c" "$here/../src/chambers.h" | sha256sum | cut -c1-64)
+if [[ ! -x $binary ]]; then
+  (
+    flock -x 9
+    [[ ! -x $binary ]] || exit 0
+    trap 'rm -f -- "$binary.$$"' EXIT
+    clang -O2 -Wall -Wextra -Werror "$here/../src/queue.c" -l:libcrypto.so.3 -o "$binary.$$"
+    mv "$binary.$$" "$binary"
+  ) 9>"$binroot/build.lock"
+fi
+version=$(sed -n 's/^JAVA_VERSION="\(.*\)"/\1/p' "$JAVA_HOME/release")
+[[ -n $version ]] || exit 2
+exec "$binary" "$base" "$JAVA_HOME/bin/java" "$base/bridge:$base/classes${classpath:+:$classpath}" "$main" \
+  "$(realpath "${CAPC_JVM_TMP:-/dev/shm}")" "$version" "$@"
