@@ -1,6 +1,9 @@
 /* capc: decides whether a capsule's challenger holds what its judge asks.
  *   capc fast DIR       on every save: build with TinyCC, run the judge
  *   capc check DIR      everything, with Clang, sanitizers, targets, proof and timing [--json]
+ *   capc order DIR      replay confirmed situations with different worker histories [--json]
+ *   capc tasks DIR      inspect a fixed-borrow task and compare concurrent executions
+ *   capc evolve DIR     search task kernels, layouts and schedules on two corpora
  *   capc watch DIR      `fast` when the challenger or its evidence changes, without a restart
  *   capc calibrate DIR  each broken example must be rejected by the criterion it names
  *   capc mutate DIR     breaks the challenger one token at a time and lists what nobody noticed
@@ -44,7 +47,9 @@ static int too_long(int sig) { return sig == SIGPROF || sig == SIGALRM; }
 
 enum { MAX_RESULTS = 64, JOBS = 8, PATH_LEN = 512, MAX_USES = 24, FLAGS = 24 };
 typedef struct { char id[40], seal[24], why[400]; int verdict; double ms; } result;
-typedef struct { int count, current; result r[MAX_RESULTS]; } report;
+/* Extra entries for a stopped judge, starvation, two replays, seven
+ * inspection tasks, the platform evidence and timing. */
+typedef struct { int count, current; result r[MAX_RESULTS + 15]; } report;
 
 static const char *harness;
 static char dir[256], name[64], tmp[128], tools[256], judge_so[PATH_LEN];
@@ -204,6 +209,7 @@ static void judge(const char *so, report *out, unsigned seconds) {
     if (hidden) munmap(hidden, hidden_size);
     const cap_judge *j = warm ? warm : load_judge();
     if (!j) _exit(8);
+    if (j->count > MAX_RESULTS) _exit(9);
     for (size_t i = 0; i < j->count; i++) set(&out->r[i], j->checks[i].id, j->checks[i].seal, CAP_UNRESOLVED, "did not run");
     out->count = (int)j->count;
     sandbox(); /* before the challenger is loaded: loading can already run code */
@@ -234,7 +240,7 @@ static void starve(const char *so, report *out) {
   char header[PATH_LEN], l[400];
   const cap_judge *j = warm ? warm : load_judge();
   line_with(text(header, "%s/capsule.h", dir), "arena *", l, sizeof l);
-  if (!j || (!*l && !j->starve) || out->count >= MAX_RESULTS) return;
+  if (!j || (!*l && !j->starve)) return;
   result *r = &out->r[out->count++];
   if (!j->starve) { set(r, "memory/refuses", "Compared", CAP_UNRESOLVED, "it borrows an arena, and no case runs out of it"); return; }
   int refused = 0, finished = 0;
@@ -260,6 +266,7 @@ static void starve(const char *so, report *out) {
 }
 
 static void echoes(const char *so, report *out); /* echo.h */
+static void replay(const char *so, report *out, int order);
 static int brief; /* one failure is enough: for planted defects */
 
 static int build_tcc(const char *src, const char *so, const char *log) {
@@ -337,7 +344,7 @@ static void check_symbols(const char *src, result *r) {
   }
   if (t) fclose(t);
   text(o, "%s/sym.o", tmp), text(log, "%s/sym.log", tmp);
-  if (RUN(log, 30, "clang", "-O1", "-fno-builtin", "-fPIC", include_own, "-c", (char *)src, "-o", o) || RUN(log, 10, "nm", "-u", o)) {
+  if (RUN(log, 30, "clang", "-O1", "-fno-builtin", "-fPIC", include_own, include_harness, "-c", (char *)src, "-o", o) || RUN(log, 10, "nm", "-u", o)) {
     set(r, "safety/no-system", "Inspected", CAP_FAIL, "does not build");
     return;
   }
@@ -461,7 +468,7 @@ static void check_targets(const char *src, result *r) {
   fclose(f);
   for (int i = 0; i < 5; i++) {
     snprintf(t, sizeof t, "--target=%s", T[i]);
-    if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, include_own, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
+    if (RUN(log, 30, "clang", t, "-O2", "-ffreestanding", "-isystem", tmp, include_own, include_harness, "-Wall", "-Wextra", "-Werror", "-c", (char *)src, "-o", "/dev/null")) {
       line_with(log, "error", e, sizeof e);
       if (asks) set(r, "portability/builds", "Inspected", CAP_UNRESOLVED, "no current link evidence for all system adapters");
       else set(r, "portability/builds", "Inspected", CAP_FAIL, "%s: %s", T[i], strstr(e, "error") ? strstr(e, "error") : e);
@@ -476,7 +483,7 @@ static void check_stack(const char *src, result *r) {
   char o[PATH_LEN], su[PATH_LEN], log[PATH_LEN], l[400];
   long most = -1, limit = -1;
   text(o, "%s/stack.o", tmp), text(su, "%s/stack.su", tmp), text(log, "%s/stack.log", tmp);
-  RUN(log, 30, "clang", "-O2", "-fstack-usage", include_own, "-c", (char *)src, "-o", o);
+  RUN(log, 30, "clang", "-O2", "-fstack-usage", include_own, include_harness, "-c", (char *)src, "-o", o);
   FILE *f = fopen(su, "r");
   while (f && fgets(l, sizeof l, f)) { char *t = strchr(l, '\t'); if (t && atol(t) > most) most = atol(t); }
   if (f) fclose(f);
@@ -671,6 +678,32 @@ static void check_time(const char *so, report *all) {
   else set(r, "efficiency/record", "Measured", t[0] <= best * 1.10 ? CAP_PASS : CAP_FAIL, edge ? "%.0f ns, record %.0f ns, complete process" : t[1] > 0 ? "%.0f ns, record %.0f ns, reference %.0f ns" : "%.0f ns, record %.0f ns, answers were recorded", t[0], best, t[1]);
 }
 
+static int task_check(const char *src, report *out, int evolve) {
+  char script[PATH_LEN], log[PATH_LEN], line[512] = "", detail[512] = "";
+  int code = RUN(text(log, "%s/tasks.log", tmp), evolve ? 180 : 60, "bash",
+                 text(script, "%s/src/tasks.sh", harness), evolve ? "evolve" : "tasks",
+                 dir, (char *)src, tmp, judge_so);
+  FILE *f = fopen(log, "r");
+  if (f) {
+    if (fgets(line, sizeof line, f)) line[strcspn(line, "\r\n")] = 0;
+    if (evolve) {
+      puts(line);
+      while (fgets(detail, sizeof detail, f)) fputs(detail, stdout);
+    } else if (fgets(detail, sizeof detail, f)) detail[strcspn(detail, "\r\n")] = 0;
+    fclose(f);
+  }
+  if (evolve) return code == 1 ? 1 : code ? 2 : 0;
+  int inspected = !strncmp(line, "borrows pass ", 13);
+  int bad = !strncmp(line, "borrows 1 ", 10);
+  set(&out->r[out->count++], "memory/borrows", "Inspected", inspected ? CAP_PASS : bad ? CAP_FAIL : CAP_UNRESOLVED,
+      "%s", inspected ? line + 13 : bad ? line + 10 : *line ? line : "task tools unavailable");
+  if (!inspected) return bad ? 1 : 2;
+  int pass = code == 0 && strstr(detail, "serial and 1/2/4 workers");
+  set(&out->r[out->count++], "tasks/parallel", "Compared", pass ? CAP_PASS : code == 1 ? CAP_FAIL : CAP_UNRESOLVED,
+      "%s", *detail ? detail : "task comparison incomplete");
+  return pass ? 0 : code == 1 ? 1 : 2;
+}
+
 /* `proof` off: the slow proof is left out, and says so nowhere, so only calibration may ask for that. */
 static int full(const char *src, report *all, int timing, int proof) {
   void (*const task[])(const char *, result *) = {check_symbols, check_sanitizers, check_uninitialized, check_static, check_targets, check_stack, check_proof};
@@ -683,9 +716,11 @@ static int full(const char *src, report *all, int timing, int proof) {
   memset(all, 0, sizeof *all);
   if (build_clang(src, text(so, "%s/full.so", tmp))) set(&all->r[all->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang");
   else if (edge) judge_edge(so, all);
-  else judge(so, all, 20), starve(so, all), echoes(so, all);
+  else judge(so, all, 20), starve(so, all), replay(so, all, 1);
   for (int i = 0; i < tasks; i++) waitpid(p[i], NULL, 0), all->r[all->count++] = side->r[i];
   same_result(targets, &all->r[all->count++]);
+  char contract[PATH_LEN];
+  if (!access(text(contract, "%s/task.tsv", dir), F_OK)) task_check(src, all, 0);
   if (timing) check_time(so, all);
   munmap(side, sizeof *side);
   for (int i = 0; i < all->count; i++) if (all->r[i].verdict == CAP_FAIL) return 1;
@@ -947,7 +982,7 @@ static void watch_graph(int json) {
 int main(int argc, char **argv) {
   char src[PATH_LEN], judge_c[PATH_LEN], log[PATH_LEN];
   int json = argc > 3 && !strcmp(argv[3], "--json"), code = 2;
-  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|moment|holdout|record|time|lab|build|repo DIR [options]\n"); return 2; }
+  if (argc < 3) { fprintf(stderr, "usage: capc fast|check|watch|calibrate|mutate|shape|echo|order|tasks|evolve|moment|holdout|record|time|lab|build|repo DIR [options]\n"); return 2; }
   prctl(PR_SET_DUMPABLE, 0); /* wrong code crashes here all the time: a dump of each one would take longer than the judging */
   char *real = realpath(argv[2], NULL);
   if (!real) { fprintf(stderr, "capc: no folder %s\n", argv[2]); return 2; }
@@ -972,16 +1007,23 @@ int main(int argc, char **argv) {
   read_uses(dir);
   if (strcmp(argv[1], "build")) read_uses_of(dir, "judge.c"); /* what only a judge uses never ships */
   if (use_count && !strcmp(argv[1], "watch")) { watch_graph(json); clean(); return 2; }
-  to_memory();
-  text(judge_c, "%s/at%s/judge.c", tmp, dir);
   if (!strcmp(argv[1], "build")) {
-    char to[PATH_LEN]; /* the folder it goes to, if there is none yet */
-    if (argc > 3 && strrchr(text(to, "%s", argv[3]), '/')) *strrchr(to, '/') = 0, mkdir(to, 0755);
-    edge = 1, code = argc < 4 ? 2 : build_clang(src, argv[3]);
-    if (code) line_with(text(log, "%s/clang.log", tmp), "error", tools, sizeof tools), fprintf(stderr, "capc: %s\n", argc < 4 ? "build DIR OUTPUT" : tools);
+    if (argc != 4) { fprintf(stderr, "capc build DIR OUTPUT\n"); clean(); return 2; }
+    char to[PATH_LEN], script[PATH_LEN], *parent = strrchr(text(to, "%s", argv[3]), '/');
+    if (parent) *parent = 0, mkdir(to, 0755);
+    char *args[MAX_USES + 6] = {"bash", text(script, "%s/src/build.sh", harness), argv[3], tmp, dir};
+    for (int i = 0; i < use_count; i++) args[i+5] = uses[i];
+    code = run(log, 120, args);
+    if (code || getenv("CAPC_BUILD_TRACE")) {
+      char message[8192];
+      slurp(log, message, sizeof message);
+      fprintf(stderr, "%s", message);
+    }
     clean();
     return code ? 1 : 0;
   }
+  to_memory();
+  text(judge_c, "%s/at%s/judge.c", tmp, dir);
   char script[PATH_LEN];
   edge = !access(text(script, "%s/judge.sh", dir), R_OK);
   if (!edge && BUILD(log, 60, "clang", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-shared", "-fPIC", judge_c, "-o", judge_so)) {
@@ -999,7 +1041,24 @@ int main(int argc, char **argv) {
     for (int i = 3; i < files; i++) if (!strcmp(argv[i], "--with")) files = i + 1; else if (!strcmp(argv[i], "--quiet")) verbose = 0; else if (!strcmp(argv[i], "--src") && i + 1 < argc) text(src, "%s", argv[++i]);
     code = shape(src, r, verbose, argv + files, argc - files), print(r, 0, now_ms() - start);
   } else if (!strcmp(argv[1], "fast")) code = fast(src, "fast", r), print(r, json, now_ms() - start);
-  else if (!strcmp(argv[1], "check")) {
+  else if (!strcmp(argv[1], "tasks") || !strcmp(argv[1], "evolve")) {
+    int evolve = !strcmp(argv[1], "evolve");
+    if (edge || !(argc == 3 || (!evolve && argc == 4 && json))) fprintf(stderr, "use tasks DIR [--json] or evolve DIR on a task library\n");
+    else {
+      code = task_check(src, r, evolve);
+      if (!evolve) print(r, json, now_ms() - start);
+    }
+  } else if (!strcmp(argv[1], "order")) {
+    char so[PATH_LEN];
+    if (edge || !(argc == 3 || (argc == 4 && json))) fprintf(stderr, "capc order DIR [--json] requires a library capsule\n");
+    else {
+      if (build_clang(src, text(so, "%s/order.so", tmp))) set(&r->r[r->count++], "build", "Inspected", CAP_FAIL, "does not build with Clang");
+      else replay(so, r, 1);
+      print(r, json, now_ms() - start);
+      int verdict = r->count ? r->r[r->count - 1].verdict : CAP_UNRESOLVED;
+      code = verdict == CAP_PASS ? 0 : verdict == CAP_FAIL ? 1 : 2;
+    }
+  } else if (!strcmp(argv[1], "check")) {
     const int untimed = argc > 3 && !strcmp(argv[3], "--untimed");
     code = full(src, r, !untimed, 1), print(r, json, now_ms() - start);
     for (int i = 0; !code && i < r->count; i++) if (r->r[i].verdict == CAP_UNRESOLVED) code = 2;

@@ -122,12 +122,70 @@ static void show_text(const char *p, size_t n, size_t most) {
 
 static int baseline_only;
 
+/* Independent processes have independent histories. Every comparison uses the
+ * original row number and pinned bytes, never another worker's output. */
+enum replay_mode { IN_ORDER, REVERSE, EVEN_ROWS, ODD_ROWS };
+
+static pid_t replay_start(const cap_judge *j, const char *so, int rows, enum replay_mode mode, result *r) {
+  static const char *const label[] = {"forward", "reverse", "even", "odd"};
+  int split = mode == EVEN_ROWS || mode == ODD_ROWS;
+  set(r, mode == IN_ORDER ? "echo/answers" : "echo/order", "Compared", CAP_FAIL, "%s: did not finish loading", label[mode]);
+  pid_t p = fork();
+  if (p) return p;
+  char *buffer = malloc(ANSWER), *end = cap_fence(KEPT_ROOM);
+  patience(5), quiet_sandbox();
+  cap_fn f = load_subject(so, j->symbol);
+  if (!f || !buffer) _exit(7);
+  for (int k = mode == ODD_ROWS; k < rows; k += split ? 2 : 1) {
+    int i = mode == REVERSE ? rows - 1 - k : k;
+    for (int again = 0; again <= split; again++) {
+      snprintf(r->why, sizeof r->why, "%s%s situation %d: ended the program", label[mode], again ? " repeat" : "", i);
+      memcpy(end - kept_s[i].n, kept_s[i].p, kept_s[i].n);
+      if (split) memset(buffer, again ? 0xa5 : 0x5a, kept_a[i].n);
+      const size_t n = j->answer(f, end - kept_s[i].n, kept_s[i].n, buffer, ANSWER);
+      if (n > ANSWER || (kept_a[i].n && (n != kept_a[i].n || memcmp(buffer, kept_a[i].p, n)))) {
+        snprintf(r->why, sizeof r->why, "%s%s situation %d: not what the oracle answered", label[mode], again ? " repeat" : "", i);
+        _exit(1);
+      }
+    }
+  }
+  r->verdict = CAP_PASS; /* An early exit(0) must not pass a partial replay. */
+  _exit(0);
+}
+
+static void replay_finish(pid_t p, result *r) {
+  int st;
+  pid_t ended;
+  do ended = p < 0 ? -1 : waitpid(p, &st, 0); while (p > 0 && ended < 0 && errno == EINTR);
+  if (ended < 0) set(r, r->id, r->seal, CAP_UNRESOLVED, "could not run the replay process");
+  else if (WIFSIGNALED(st) && too_long(WTERMSIG(st)))
+    set(r, r->id, r->seal, !strcmp(r->id, "echo/order") ? CAP_UNRESOLVED : CAP_FAIL, "replay reached its time limit");
+  else if (st) r->verdict = CAP_FAIL;
+}
+
+static void replay_order(const cap_judge *j, const char *so, int rows, result *r) {
+  double start = now_ms();
+  result *part = shared(3 * sizeof *part);
+  int workers = rows > 1 ? 3 : 2;
+  pid_t child[3];
+  for (int k = 0; k < workers; k++) child[k] = replay_start(j, so, rows, (enum replay_mode)(REVERSE + k), &part[k]);
+  set(r, "echo/order", "Compared", CAP_PASS, rows > 1 ? "%d situations, reverse and even/odd workers with repeats" : "%d situation, repeat only", rows);
+  for (int k = 0; k < workers; k++) {
+    replay_finish(child[k], &part[k]);
+    if (part[k].verdict == CAP_FAIL && r->verdict != CAP_FAIL) *r = part[k];
+    else if (part[k].verdict == CAP_UNRESOLVED && r->verdict == CAP_PASS) *r = part[k];
+  }
+  munmap(part, 3 * sizeof *part);
+  if (r->verdict == CAP_PASS && references_changed())
+    set(r, r->id, r->seal, CAP_UNRESOLVED, "evidence changed during replay");
+  r->ms = now_ms() - start;
+}
+
 /* Asked of every challenger, on every lane: the answers the oracle gave to the echoes that were kept. */
-static void echoes(const char *so, report *out) {
+static void replay(const char *so, report *out, int order) {
   const int state = read_kept();
   const int rows = baseline_only ? cases : kept;
   if (state >= 0 && !rows && out->count) return;
-  if (out->count >= MAX_RESULTS) return;
   result *r = &out->r[out->count++];
   double t = now_ms();
   const cap_judge *j = warm ? warm : load_judge();
@@ -136,27 +194,16 @@ static void echoes(const char *so, report *out) {
     return;
   }
   if (state < 0 || !j || !j->answer) { set(r, "echo/answers", "Compared", CAP_FAIL, "invalid evidence or missing answer function"); return; }
-  int waiting = 0, st = 0;
+  int waiting = 0;
   for (int i = 0; i < rows; i++) waiting += !kept_a[i].n;
-  set(r, "echo/answers", "Compared", CAP_FAIL, "situation 0: ended the program");
-  pid_t p = fork();
-  if (p == 0) {
-    char *buffer = malloc(ANSWER), *end = cap_fence(KEPT_ROOM);
-    patience(5), quiet_sandbox();
-    cap_fn f = load_subject(so, j->symbol);
-    if (!f || !buffer) _exit(7);
-    for (int i = 0; i < rows; i++) {
-      snprintf(r->why, sizeof r->why, "situation %d: ended the program", i);
-      memcpy(end - kept_s[i].n, kept_s[i].p, kept_s[i].n);
-      const size_t n = j->answer(f, end - kept_s[i].n, kept_s[i].n, buffer, ANSWER);
-      if (kept_a[i].n && (n != kept_a[i].n || memcmp(buffer, kept_a[i].p, n))) { snprintf(r->why, sizeof r->why, "situation %d: not what the oracle answered", i); _exit(1); }
-    }
-    _exit(0);
-  }
-  if (p < 0 || waitpid(p, &st, 0) != p) st = -1;
-  if (!st) set(r, "echo/answers", "Compared", waiting ? CAP_UNRESOLVED : CAP_PASS, waiting ? "%d situations, %d wait for the oracle" : "%d situations, as the oracle answered", rows, waiting);
+  replay_finish(replay_start(j, so, rows, IN_ORDER, r), r);
+  if (r->verdict == CAP_PASS)
+    set(r, "echo/answers", "Compared", waiting ? CAP_UNRESOLVED : CAP_PASS, waiting ? "%d situations, %d wait for the oracle" : "%d situations, as the oracle answered", rows, waiting);
   r->ms = now_ms() - t;
+  if (order && r->verdict == CAP_PASS) replay_order(j, so, rows, &out->r[out->count++]);
 }
+
+static void echoes(const char *so, report *out) { replay(so, out, 0); }
 
 static int queued;
 

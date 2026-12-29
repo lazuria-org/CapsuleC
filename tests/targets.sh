@@ -34,4 +34,16 @@ cp "$root/four" "$root/targets.tsv"
 receipt macos-arm64 native "$key"
 echo '/* changed */' >>"$d/capsule.h"
 test_result '?' 'stale'
+echo '#include <capsule_c/java_int.h>' >>"$d/capsule.h"
+keys() { (cd "$root/capsules"; sha256sum echo_words/{echo_words.c,capsule.h,oracle/targets/test.c,oracle/targets/run.sh}); }
+native() {
+  : >"$root/targets.tsv"
+  for platform in linux-x64 windows-x64 linux-arm64 macos-x64 macos-arm64; do receipt "$platform" native "$key"; done
+}
+key=$(keys | sha256sum | cut -c1-64)
+native
+test_result '?' 'stale'
+key=$({ keys; sha256sum <include/capsule_c/java_int.h; } | sha256sum | cut -c1-64)
+native
+test_result + '5/5 native'
 echo '+ only matching native results on every target count, for the exact reviewed inputs'

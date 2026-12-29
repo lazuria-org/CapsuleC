@@ -11,6 +11,11 @@ Use the neighboring tests to exercise the change and run the self-check before r
 Keep the reference, workload, protected limits and reserved evaluations independent of candidates.
 Repository artifacts are in English.
 
+Keep guides under `docs/` in the same commit as the behavior they describe.
+Review each public page before setting `publish: true` in its front matter.
+LazuriaDocs collects pinned commits. Never edit generated site pages by hand.
+Builds and offline tests must work without a documentation checkout.
+
 A skill change needs a paired trial with independent authors under the same model and budget.
 Require an improvement on fresh withheld tasks, no lost checks and human review. Never
 promote a proposal from the task that suggested it. See [the evaluation guide](evals/README.md).

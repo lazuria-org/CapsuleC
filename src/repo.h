@@ -59,7 +59,7 @@ static int guide_file(const char *path) {
 /* Every file has a role. There is no place for loose code, so a scenario can only be data. */
 static void known_files(void) {
   static const char *const ROOT[] = {"targets.tsv", "README.md", "DESIGN.md", "AGENTS.md", "CLAUDE.md", "LICENSE", ".gitignore", ".gitattributes", "capc", ".githooks/commit-msg", NULL};
-  static const char *const PART[] = {"capsule.h", "platform.h", "judge.c", "judge.sh", "cases.bin", "echo.bin", "budget.tsv", "decisions.tsv", "system.tsv", "prove.c", NULL};
+  static const char *const PART[] = {"capsule.h", "platform.h", "judge.c", "judge.sh", "cases.bin", "echo.bin", "budget.tsv", "decisions.tsv", "system.tsv", "task.tsv", "prove.c", NULL};
   for (int i = 0; i < file_count; i++) {
     const char *f = files[i], *end = strrchr(f, '.');
     const member *m = owner(f);
@@ -322,10 +322,10 @@ static int lanes(int *incomplete) {
   for (int i = 0; i < member_count; i++) {
     char command[PATH_LEN * 4];
     at_member(&members[i]), read_uses_of(dir, "judge.c");
-    int n = snprintf(command, sizeof command, "set -e; { cat '%s'; clang --version; gcc --version; cat '%s'/usr/bin/tcc; find '%s'", self_, tools, dir);
+    int n = snprintf(command, sizeof command, "set -e; { cat '%s' \"$1\"/include/capsule_c/*.h \"$1\"/src/*; clang --version; gcc --version; cat '%s'/usr/bin/tcc; find '%s'", self_, tools, dir);
     for (int k = 0; k < use_count; k++) n += snprintf(command + n, sizeof command - (size_t)n, " '%s'", uses[k]);
     snprintf(command + n, sizeof command - (size_t)n, " -type f | LC_ALL=C sort | xargs -d '\\n' cat; } | sha256sum");
-    const int bad = RUN(text(list, "%s/key", tmp), 30, "sh", "-c", command);
+    const int bad = RUN(text(list, "%s/key", tmp), 30, "sh", "-c", command, "sh", (char *)harness);
     slurp(list, key[i], sizeof key[i]);
     if (bad || strspn(key[i], "0123456789abcdef") != 64) { fault("repo/receipts", "%s: cannot tell what its answers depend on: %s", members[i].at, key[i]); return 1; }
     key[i][64] = 0;

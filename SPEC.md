@@ -42,6 +42,7 @@ terrain/
   capsule.h       the contract                                               locked
   judge.c         reference, cases and properties                            locked
   cases.bin       situations and their answers, in bulk                      locked
+  task.tsv        optional fixed input, output and scratch widths            locked
   echo.bin        situations found by the Echo Chamber                       only grows
   oracle/ask.sh   asks whoever knows the right answer                        locked
   broken/*.c      wrong versions that must be rejected, each for its reason  locked
@@ -78,6 +79,13 @@ on the stack, within `STACK_MAX`. A capsule that outgrows its arena reports it. 
 
 An arena hides overflows inside itself from AddressSanitizer, so in the full lane it marks what is not lent
 as poisoned.
+
+The [fixed-borrow profile](docs/tasks.md) adds two criteria to the full check.
+`memory/borrows` inspects the LLVM instructions of a single straight-line byte
+kernel. `tasks/parallel` compares indexed results for a serial loop, fused
+parallel ranges and strided execution. The caller owns all storage. Each task borrows
+one input, one output and one private, zeroed scratch range until return. General
+C functions, external callers and other builds remain outside this inspection.
 
 ### The challenger is untrusted code
 
@@ -171,9 +179,30 @@ and provenance of the machine. They carry no remote attestation.
 The suite under `capsules/*/oracle/targets/` must exercise every member. The source digest uses SHA-256
 over the ordered output of `sha256sum` from `capsules/` in the C locale. For each member it covers
 `NAME/NAME.c`, `NAME/capsule.h` and any `NAME/platform.h`, followed by the suite's C files and then
-its shell scripts. This format is for projects whose production inputs fit that list. Change the schema
+its shell scripts. If a member's main C file or a header in its directory mentions
+`java_int.h`, append the output of `sha256sum < "$CAPC_HOME/include/capsule_c/java_int.h"`
+once before the outer digest. Use a literal include. Projects with no such reference keep
+their previous keys. This format is for projects whose production inputs fit that list. Change the schema
 before adding other inputs. A stale, malformed or incomplete set cannot approve a release. Test variants
 and calibration cases never inherit these receipts.
+
+### Integer semantics
+
+An implementation can choose the inline operations in `capsule_c/java_int.h`.
+They implement wrapping 32-bit and 64-bit arithmetic, masked shifts including
+negative distances, truncating division and remainder, and conversions from
+IEEE binary64 with saturation and NaN mapped to zero. They require a 32-bit
+unsigned int and ordinary floating-point semantics. They do not change C
+expressions outside those calls or specify floating-point arithmetic, FMA,
+transcendental functions, byte order or scheduling.
+
+The [fixture](tests/arithmetic/Arithmetic.java) generates 3,575 rows of
+expected bytes with the JVM. Each contains 20 results. The independent
+[C replay](tests/arithmetic_replay.c) also works with a standalone compiler.
+The [proof model](tests/arithmetic/prove.c) checks safety for arbitrary
+16-byte inputs and a separate 120-byte output. Equivalence to Java is
+compared on the recorded rows. The fixture has no five-host execution
+receipt or approved stack budget. Its full verdict remains inconclusive.
 
 ## 7. First criteria
 
@@ -269,6 +298,11 @@ time after a successful fast check. The repository reruns timings even when othe
 
 ## 9. Lab
 
+For fixed-borrow tasks, `capc evolve` searches the declared implementations
+and mutates execution plans around the fastest surviving plan. It compares the
+finalist to the serial baseline on a second corpus. Only reviewed changes can
+be adopted, and they still go through the ordinary full check.
+
 In the Lab any technique is allowed: data layouts, speculation with a cheap check, several versions chosen on
 the player's CPU, generated code. Nothing leaves the Lab without the same criteria as everything else. The
 current implementation, in C or Rust, always competes.
@@ -296,6 +330,24 @@ The Lab adds implementations (columns). The Echo Chamber adds situations (rows).
 
 **The Chamber never decides what is right.** A crash needs no oracle. Everything else does, and without one the new
 echoes are inconclusive. If the challenger and the oracle differ, the challenger fails until it is fixed.
+
+### Replaying independent situations
+
+`capc order DIR [--json]` builds the library with optimized Clang and
+compares complete answer bytes against the pinned oracle. `echo/answers`
+runs in file order. A confirmed baseline enables `echo/order` with the
+Compared seal. A fresh process visits rows in reverse. Two other processes
+take alternating rows, each replaying its own row twice in succession
+with different initial output bytes. A single row only tests repetition.
+Failure reports the original zero-based index. An ordered interaction
+belongs inside a single Moment. Each Moment must start independently.
+
+This also runs during the full check and the Lab's final evaluation.
+An isolated order request without evidence is unresolved. Missing or
+conflicting oracle answers cannot pass. A changed evidence file during a
+successful order comparison leaves it unresolved. These processes do not
+share the subject's memory. The test cannot rule out races in a threaded
+host, prove ownership or establish equivalence on unseen inputs.
 
 ### Evidence and review
 
@@ -367,6 +419,7 @@ Rules that keep the answer honest:
 | [OptiProve](https://github.com/RajarshiGO/optiprove-ai-agent) | agents optimize C kernels behind a verifier | the loop, and its list of ways to cheat |
 | [CBMC](https://github.com/diffblue/cbmc) | bounded proofs and contracts | the prover |
 | [Goose](https://github.com/aardappel/goose) | a memory-safe language without a heap that compiles to C | no shared memory between threads, stacks instead of a heap |
+| [Calx](https://github.com/ellipog/calx/tree/main/docs) | checked parallel loops and defined numeric behavior | compare independent histories and offer explicit Java integer operations |
 | [TinyCC](https://repo.or.cz/tinycc.git) | a very fast C compiler | the fast lane |
 | [Mull](https://github.com/mull-project/mull) | mutation for C and C++ | a candidate mutation engine |
 | [`-fbounds-safety`](https://clang.llvm.org/docs/BoundsSafety.html) | bounds annotations enforced by Clang | annotation names, if they fit |

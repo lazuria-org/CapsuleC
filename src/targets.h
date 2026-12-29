@@ -10,11 +10,14 @@ static int target_keys(const char *project, char source[65], char receipts[65]) 
   if (access(text(path, "%s/targets.tsv", project), F_OK)) return 0;
   if (RUN(text(log, "%s/target-key", tmp), 10, "bash", "-ec",
           "set -o pipefail; export LC_ALL=C; cd \"$1/capsules\"; "
-          "{ for n in *; do test -f \"$n/$n.c\" || continue; "
+          "{ ints=0; for n in *; do test -f \"$n/$n.c\" || continue; "
           "sha256sum \"$n/$n.c\" \"$n/capsule.h\"; "
-          "if test -f \"$n/platform.h\"; then sha256sum \"$n/platform.h\"; fi; done; "
-          "sha256sum */oracle/targets/*.c */oracle/targets/*.sh; } | sha256sum; "
-          "sha256sum < ../targets.tsv", "bash", (char *)project)) return -1;
+          "if test -f \"$n/platform.h\"; then sha256sum \"$n/platform.h\"; fi; "
+          "if test -f \"$n/task.tsv\"; then sha256sum \"$n/task.tsv\"; fi; "
+          "if grep -Fq 'java_int.h' \"$n/$n.c\" \"$n\"/*.h; then ints=1; fi; done; "
+          "sha256sum */oracle/targets/*.c */oracle/targets/*.sh; "
+          "if test $ints = 1; then sha256sum < \"$2/include/capsule_c/java_int.h\"; fi; } | sha256sum; "
+          "sha256sum < ../targets.tsv", "bash", (char *)project, (char *)harness)) return -1;
   slurp(log, lines, sizeof lines);
   if (sscanf(lines, "%64[0-9a-f]  -\n%64[0-9a-f]  -", source, receipts) != 2 ||
       strlen(source) != 64 || strlen(receipts) != 64) return -1;
